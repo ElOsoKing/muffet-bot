@@ -2533,7 +2533,7 @@ async function handleMessage(client, channel, tags, message, self) {
     if (now - (vozCmdCooldown[channelName] || 0) < 20000) return;
     vozCmdCooldown[channelName] = now;
     const base = (process.env.BASE_URL || 'https://silklybot.com').replace(/\/$/, '');
-    client.say(channel, `🎙️ ¡Manda una nota de voz al stream! Grábala aquí 👉 ${base}/voz/${channelName} y canjea "🎙️ Nota de voz" con tus puntos. Si un mod la aprueba, suena en directo 🕷️`);
+    client.say(channel, `🎙️ ¡Manda una nota de voz al stream! Grábala o escríbela aquí 👉 ${base}/voz/${channelName} — si un mod la aprueba, suena en directo con tu nombre 🕷️`);
     return;
   }
   if (firstWord === '!uptime') {
@@ -5029,6 +5029,31 @@ const server = http.createServer((req, res) => {
         handleTwitchEvent(data.type, data.event).catch(e => console.error('[event]', e.message));
         res.writeHead(200); res.end('ok');
       } catch(e) { res.writeHead(400); res.end(); }
+    });
+  } else if (req.method === 'POST' && req.url === '/points') {
+    // El servidor de silklybot.com pide cobrar o devolver puntos (notas de voz pagadas con puntos de SilklyBot).
+    // Lo hace el bot porque es quien tiene los puntos al día en memoria: así nadie pisa los cambios del otro.
+    let body = '';
+    req.on('data', chunk => { body += chunk; if (body.length > 10000) req.destroy(); });
+    req.on('end', () => {
+      const send = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
+      try {
+        const d = JSON.parse(body);
+        if (d.secret !== BOT_SECRET) return send(403, { ok: false });
+        const ch = String(d.channel || '').toLowerCase(), user = String(d.user || '').toLowerCase(), delta = Math.trunc(Number(d.delta) || 0);
+        const cfg = channelConfigs[ch];
+        if (!cfg || !/^[a-z0-9_]{2,25}$/.test(user) || Math.abs(delta) > 10000000) return send(404, { ok: false, error: 'channel' });
+        if (cfg.points_config && cfg.points_config.enabled === false) return send(200, { ok: false, error: 'disabled' });
+        const vp = cfg.viewer_points || (cfg.viewer_points = {});
+        const cur = Number(vp[user]) || 0;
+        if (delta < 0 && cur < -delta) return send(200, { ok: false, error: 'insufficient', balance: cur });
+        if (delta !== 0) {
+          vp[user] = Math.max(0, cur + delta);
+          saveViewerPoints(ch, vp);
+          console.log(`[puntos] #${ch} ${user} ${delta > 0 ? '+' : ''}${delta} (${d.reason || 'web'}) → ${vp[user]}`);
+        }
+        send(200, { ok: true, balance: Number(vp[user]) || 0, name: cfg.points_config?.name || 'puntos', emoji: cfg.points_config?.emoji || '🏆' });
+      } catch (e) { send(400, { ok: false }); }
     });
   } else if (req.url === '/health') {
     res.writeHead(200); res.end('ok');
