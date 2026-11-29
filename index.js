@@ -2511,6 +2511,22 @@ async function handleMessage(client, channel, tags, message, self) {
     client.say(channel, `🕷️ Este bot es SilklyBot: alertas, música, propinas, juegos y más para tu canal de Twitch, gratis y en español 👉 ${base}/r/${channelName} (si te registras con este link, tú y ${channelName} ganan 14 días de Pro ⭐)`);
     return;
   }
+  // ── !escena <nombre>: cambia lo que muestra el link principal de la escena (dueño y mods) ──
+  if (firstWord === '!escena' && !channelConfigs[channelName]?.commands?.[firstWord]) {
+    if (!isMod(tags, channelName)) return;
+    const name = message.trim().split(/\s+/).slice(1).join(" ").slice(0, 40);
+    const base = (process.env.BASE_URL || 'https://silklybot.com').replace(/\/$/, '');
+    fetch(`${base}/api/internal/scene`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ secret: BOT_SECRET, channel: channelName, name, by: tags.username }), signal: AbortSignal.timeout(8000) })
+      .then(r => r.json()).then(d => {
+        const list = (d.list || []).join(', ');
+        if (d.ok && d.scene) client.say(channel, `🧩 Escena cambiada a "${d.scene}" ✓`);
+        else if (d.ok) client.say(channel, list ? `🧩 Escena activa: "${d.active}". Escenas: ${list}. Cámbiala con !escena nombre` : '🧩 Todavía no hay escenas. Créalas en silklybot.com → Escena');
+        else if (d.error === 'notfound') client.say(channel, `🧩 No encontré esa escena. Tienes: ${list}`);
+        else if (d.error === 'one') client.say(channel, d.pro ? '🧩 Solo tienes una escena. Crea otra en silklybot.com → Escena' : '🧩 Cambiar de escena desde el chat es del plan Pro 💎');
+      }).catch(() => {});
+    return;
+  }
   // ── !voz: link para mandar una nota de voz al stream ──
   if ((firstWord === '!voz' || firstWord === '!nota') && !channelConfigs[channelName]?.commands?.[firstWord]) {
     const now = Date.now();
