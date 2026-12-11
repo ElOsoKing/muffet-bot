@@ -1135,7 +1135,7 @@ const MUSIC_FREE = { queue: 10, per_user: 1, max_min: 6 };
 const MUSIC_PRO_QUEUE = 50;
 
 function proOnly(client, channel, username) {
-  client.say(channel, `@${username} Este comando es exclusivo del plan Pro~ Visita muffet-dashboard.onrender.com/plans para más info 🕷️⭐`);
+  client.say(channel, `@${username} Este comando es exclusivo del plan Pro~ Visita silklybot.com/plans para más info 🕷️⭐`);
 }
 
 // ── Bots conocidos a ignorar ──
@@ -3546,7 +3546,7 @@ async function handleMessage(client, channel, tags, message, self) {
   if (firstWord === '!redes') {
     if (!isSysCmdEnabled(channelName, 'redes')) return;
     if (isPro(channelName)) {
-      const BASE = process.env.BASE_URL || 'https://muffet-dashboard.onrender.com';
+      const BASE = (process.env.BASE_URL || 'https://silklybot.com').replace(/\/$/, '');
       client.say(channel, `🌐 Encuentra todas las redes de ${channelName} aquí: ${BASE}/canal/${channelName} 🕷️♥`);
     } else {
       const socials = formatSocials(config?.social_links || {});
