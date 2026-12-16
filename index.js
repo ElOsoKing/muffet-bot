@@ -1128,6 +1128,21 @@ function isPro(channelName) {
   return plan === 'pro' && !(cfg.plan_expires_at && Date.parse(cfg.plan_expires_at) < Date.now());
 }
 const silklyCmdCooldown = {}; // !silkly: 1 vez cada 30 s por canal
+const followageCooldown = new Map(); // !followage: 1 vez cada 10 s por persona en cada canal
+// "1 año, 3 meses y 5 días" desde la fecha del follow
+function fmtFollowage(iso) {
+  const a = new Date(iso), b = new Date();
+  if (isNaN(a)) return null;
+  let y = b.getFullYear() - a.getFullYear(), m = b.getMonth() - a.getMonth(), d = b.getDate() - a.getDate();
+  if (d < 0) { m--; d += new Date(b.getFullYear(), b.getMonth(), 0).getDate(); }
+  if (m < 0) { y--; m += 12; }
+  const parts = [];
+  if (y) parts.push(`${y} año${y === 1 ? '' : 's'}`);
+  if (m) parts.push(`${m} mes${m === 1 ? '' : 'es'}`);
+  if (d) parts.push(`${d} día${d === 1 ? '' : 's'}`);
+  if (!parts.length) { const h = Math.floor((b - a) / 3600e3); return h >= 1 ? `${h} hora${h === 1 ? '' : 's'}` : 'unos minutos'; }
+  return parts.length > 1 ? parts.slice(0, -1).join(', ') + ' y ' + parts[parts.length - 1] : parts[0];
+}
 const vozCmdCooldown = {};    // !voz: 1 vez cada 20 s por canal
 const vozNoticeAt = {};       // aviso "llegó una nota de voz": como mucho 1 cada 20 s por canal
 // Música: el plan gratis la tiene con límites; Pro sin ellos (mismos números que PLAN_LIMITS en server.js)
@@ -2524,6 +2539,31 @@ async function handleMessage(client, channel, tags, message, self) {
         else if (d.ok) client.say(channel, list ? `🧩 Escena activa: "${d.active}". Escenas: ${list}. Cámbiala con !escena nombre` : '🧩 Todavía no hay escenas. Créalas en silklybot.com → Escena');
         else if (d.error === 'notfound') client.say(channel, `🧩 No encontré esa escena. Tienes: ${list}`);
         else if (d.error === 'one') client.say(channel, d.pro ? '🧩 Solo tienes una escena. Crea otra en silklybot.com → Escena' : '🧩 Cambiar de escena desde el chat es del plan Pro 💎');
+      }).catch(() => {});
+    return;
+  }
+  // ── !followage [@usuario]: desde cuándo sigue el canal (lo pregunta el dashboard con el permiso de seguidores del streamer) ──
+  if (firstWord === '!followage' && !channelConfigs[channelName]?.commands?.[firstWord]) {
+    if (!isSysCmdEnabled(channelName, 'followage')) return;
+    const ck = `${channelName}:${tags.username}`, now = Date.now();
+    if (now - (followageCooldown.get(ck) || 0) < 10000) return;
+    followageCooldown.set(ck, now);
+    if (followageCooldown.size > 5000) followageCooldown.clear();
+    const arg = (message.trim().split(/\s+/)[1] || '').replace(/^@/, '').toLowerCase();
+    const target = /^[a-z0-9_]{2,25}$/.test(arg) ? arg : String(tags.username || '').toLowerCase();
+    const mine = target === String(tags.username || '').toLowerCase();
+    const base = (process.env.BASE_URL || 'https://silklybot.com').replace(/\/$/, '');
+    fetch(`${base}/api/internal/followage`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ secret: BOT_SECRET, channel: channelName, user: target }), signal: AbortSignal.timeout(8000) })
+      .then(r => r.json()).then(d => {
+        if (d.ok && d.self) return client.say(channel, `@${username} ${mine ? 'tú eres el dueño del canal' : d.display + ' es el dueño del canal'} 😅🕷️`);
+        if (d.ok && d.followed_at) {
+          const fecha = new Date(d.followed_at).toLocaleDateString('es', { day: 'numeric', month: 'short', year: 'numeric' });
+          return client.say(channel, `💜 ${mine ? '@' + username + ' sigues' : d.display + ' sigue'} a ${channelName} desde hace ${fmtFollowage(d.followed_at)} (${fecha}) 🕷️`);
+        }
+        if (d.ok) return client.say(channel, mine ? `@${username} todavía no sigues el canal, ¿qué esperas? 🕷️♥` : `@${username} ${d.display} todavía no sigue el canal 🕷️`);
+        if (d.error === 'nouser') return client.say(channel, `@${username} no encontré a ese usuario 🕷️`);
+        if (d.error === 'token') return client.say(channel, `@${username} no pude revisarlo: ${channelName} tiene que volver a entrar al dashboard de SilklyBot 🕷️`);
       }).catch(() => {});
     return;
   }
