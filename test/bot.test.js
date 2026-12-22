@@ -1,0 +1,103 @@
+const { test, before, after } = require('node:test');
+const assert = require('node:assert');
+const http = require('node:http');
+const path = require('node:path');
+const { fork } = require('node:child_process');
+
+const SECRET = 'prueba';
+let sb, sbPort, bot, botPort = 34000 + Math.floor(Math.random() * 2000), down = false;
+const log = [], said = [];
+const nuevo = (name, pts) => ({ twitch_username: name, twitch_id: '1', approved: true, plan: 'free', viewer_points: pts, commands: {}, system_commands: {}, points_config: {}, raffle_active: {}, raffle_settings: {} });
+const db = { nee: nuevo('nee', { wolf: 500, zark: 40 }) };
+const wait = (ms) => new Promise(r => setTimeout(r, ms));
+async function until(fn, ms = 12000) { const t = Date.now(); while (Date.now() - t < ms) { if (await fn()) return true; await wait(50); } return false; }
+const post = (url, body) => fetch(`http://127.0.0.1:${botPort}${url}`, { method: 'POST', body: JSON.stringify({ secret: SECRET, ...body }) });
+const points = (user, delta) => post('/points', { channel: 'nee', user, delta }).then(r => r.json());
+
+function startBot() {
+  bot = fork(path.join(__dirname, '..', 'index.js'), [], {
+    execArgv: ['-r', path.join(__dirname, 'stub.js')], silent: true,
+    env: { PATH: process.env.PATH, PORT: botPort, BOT_SECRET: SECRET, SUPABASE_URL: `http://127.0.0.1:${sbPort}`, SUPABASE_KEY: 'k', TWITCH_CHANNEL: 'nee', TWITCH_BOT_USERNAME: 'bot', TWITCH_OAUTH_TOKEN: 'oauth:x', GROQ_API_KEY: 'x' },
+  });
+  bot.out = ''; bot.stdout.on('data', d => bot.out += d); bot.stderr.on('data', d => bot.out += d);
+  bot.on('message', m => said.push(m.say));
+  return until(async () => { const r = await post('/event', { type: 'config.changed', event: {} }).catch(() => null); return r?.status === 200; });
+}
+
+before(async () => {
+  sb = http.createServer((req, res) => {
+    let b = ''; req.on('data', c => b += c); req.on('end', () => {
+      const u = new URL(req.url, 'http://x'); const q = u.searchParams;
+      log.push({ m: req.method, q: u.search, t: Date.now(), b });
+      const send = (c, o) => { res.writeHead(c, { 'Content-Type': 'application/json' }); res.end(o === undefined ? '' : JSON.stringify(o)); };
+      if (down) return send(503, { message: 'caido' });
+      if (!u.pathname.endsWith('/streamers')) return send(200, []);
+      let rows = Object.values(db);
+      const eq = q.get('twitch_username');
+      if (eq?.startsWith('eq.')) rows = rows.filter(r => r.twitch_username === eq.slice(3));
+      if (eq?.startsWith('in.')) rows = rows.filter(r => eq.slice(4, -1).split(',').includes(r.twitch_username));
+      if (q.get('raffle_active->>winner')) rows = rows.filter(r => r.raffle_active.winner);
+      if (q.get('raffle_settings->>entry_mode')) rows = [];
+      if (req.method === 'PATCH') { rows.forEach(r => Object.assign(r, JSON.parse(b))); return send(204); }
+      const cols = q.get('select') || '*';
+      send(200, cols === '*' ? rows : rows.map(r => Object.fromEntries(cols.split(',').filter(c => c in r).map(c => [c, r[c]]))));
+    });
+  });
+  await new Promise(r => sb.listen(0, '127.0.0.1', r)); sbPort = sb.address().port;
+  assert.ok(await startBot(), 'el bot no arrancó:\n' + bot?.out);
+});
+after(() => { bot?.kill('SIGKILL'); sb.close(); });
+
+test('los puntos se guardan', async () => {
+  assert.equal((await points('wolf', 10)).balance, 510);
+  assert.ok(await until(() => db.nee.viewer_points.wolf === 510));
+});
+
+test('si la base se cae, los puntos no se pierden y se guardan al volver', async () => {
+  down = true;
+  await points('wolf', 100);
+  await wait(500); down = false;
+  await post('/event', { type: 'config.changed', event: {} }); // una recarga justo antes del reintento
+  await wait(1300);
+  assert.equal((await points('wolf', 0)).balance, 610, 'la recarga pisó los puntos nuevos con los viejos');
+  assert.ok(await until(() => db.nee.viewer_points.wolf === 610), 'no se guardó al volver la base');
+});
+
+test('un aviso repetido se atiende una sola vez', async () => {
+  const ev = { type: 'raffle.redemption', id: 'abc', event: { channel: 'nee', username: 'zark', count: 7 } };
+  await post('/event', ev); await post('/event', ev); await wait(200);
+  assert.equal(said.filter(x => x.includes('Somos 7')).length, 1);
+});
+
+test('una clave incorrecta se rechaza', async () => {
+  assert.equal((await post('/event', { secret: 'otra', type: 'config.changed' })).status, 403);
+});
+
+test('un cambio del dashboard se aplica sin esperar', async () => {
+  db.nee.commands = { '!prueba': { response: 'funciona', perms: ['everyone'] } };
+  await post('/event', { type: 'config.changed', event: {} });
+  await wait(1800);
+  bot.send({ chat: '!prueba', ch: 'nee', user: 'zark' });
+  assert.ok(await until(() => said.some(x => x.includes('funciona')), 3000), said.join('\n'));
+});
+
+test('quitar a alguien del ranking no lo revive el bot', async () => {
+  await post('/event', { type: 'points.remove', event: { channel: 'nee', user: 'zark' } });
+  assert.ok(await until(() => !('zark' in db.nee.viewer_points)));
+});
+
+test('un canal nuevo entra con sus puntos, nunca en cero', async () => {
+  db.nuevo = nuevo('nuevo', { ana: 77 });
+  await post('/event', { type: 'config.changed', event: {} });
+  assert.ok(await until(async () => (await post('/points', { channel: 'nuevo', user: 'ana', delta: 0 }).then(r => r.json())).balance === 77));
+});
+
+test('al apagarse guarda el XP que estaba esperando', async () => {
+  const antes = db.nee.viewer_points.luna;
+  bot.send({ chat: 'hola a todos', ch: 'nee', user: 'luna' });
+  await wait(600);
+  assert.equal(db.nee.viewer_points.luna, antes, 'el XP no debería guardarse todavía');
+  const code = await new Promise(r => { bot.once('exit', r); bot.kill('SIGTERM'); });
+  assert.equal(code, 0, bot.out.slice(-600));
+  assert.ok(db.nee.viewer_points.luna > 0, 'se perdió el XP: ' + JSON.stringify(db.nee.viewer_points));
+});

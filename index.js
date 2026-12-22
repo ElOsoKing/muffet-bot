@@ -25,6 +25,13 @@ const SUPABASE_KEY        = process.env.SUPABASE_KEY;
 const BOT_SECRET          = process.env.BOT_SECRET || 'muffetbot-internal-2026';
 const BOT_PORT            = process.env.PORT || process.env.BOT_PORT || 3001;
 
+// ── Tiempo límite para todas las peticiones: si un servicio se cuelga, la función falla en 20 s en vez de quedarse esperando ──
+const _rawFetch = globalThis.fetch;
+globalThis.fetch = (url, opts = {}) => _rawFetch(url, opts.signal ? opts : { ...opts, signal: AbortSignal.timeout(20000) });
+const BOOT_AT = Date.now();
+let shuttingDown = false; // se está apagando: se guarda lo pendiente y no se aceptan eventos nuevos
+let botReady = false;     // ya cargó los canales y entró a Twitch
+
 const groq = new Groq({ apiKey: GROQ_API_KEY });
 const ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY;
 const anthropic = ANTHROPIC_API_KEY ? new Anthropic({ apiKey: ANTHROPIC_API_KEY }) : null;
@@ -287,16 +294,24 @@ const defaultConfig = (username) => ({
 // ══════════════════════════════════════════
 //  CARGAR TODOS LOS CANALES APROBADOS
 // ══════════════════════════════════════════
-const LOAD_CHANNEL_COLUMNS = ['tips_config', 'ai_enabled', 'auto_message_interval', 'auto_messages', 'banned_words', 'bot_prompt', 'commands', 'counters', 'counters_permission', 'custom_bot_token', 'custom_bot_username', 'dbdle_config', 'emojigame_config', 'feature_flags', 'live_announcement', 'mod_config', 'mod_enabled', 'off_message', 'on_message', 'on_off_ai', 'plan', 'points_config', 'plan_expires_at', 'pokedle_config', 'primerin_config', 'raffle_settings', 'social_links', 'subathon_config', 'system_commands', 'twitch_username', 'viewer_points', 'warn_message', 'youtube_music_config'];
+const LOAD_CHANNEL_COLUMNS = ['tips_config', 'ai_enabled', 'auto_message_interval', 'auto_messages', 'banned_words', 'bot_prompt', 'commands', 'counters', 'counters_permission', 'custom_bot_token', 'custom_bot_username', 'dbdle_config', 'emojigame_config', 'feature_flags', 'live_announcement', 'mod_config', 'mod_enabled', 'off_message', 'on_message', 'on_off_ai', 'plan', 'points_config', 'plan_expires_at', 'pokedle_config', 'primerin_config', 'raffle_settings', 'social_links', 'subathon_config', 'system_commands', 'twitch_username', 'warn_message', 'youtube_music_config'];
 let greetedLoadedOnce = false;
 // Canales con puntos/XP sin guardar en Supabase: loadAllChannels NO debe pisar la memoria con datos viejos de la BD
 const viewerPointsDirty = {};
 const xpFlushTimers = {};
+// Los puntos viven en la memoria del bot. Solo se leen de la BD al arrancar (los primeros minutos, por si el bot anterior
+// todavía estaba guardando los suyos) y cuando aparece un canal nuevo: antes se bajaban los de todos cada 30 s.
+const POINTS_WARMUP_MS = 3 * 60 * 1000;
+const viewerPointsVersion = {}; // sube con cada guardado: una lectura que empezó antes de un guardado no lo puede pisar
+const goneChannels = new Set();  // canales que salieron de la lista (borrados o bloqueados): si vuelven, sus puntos se leen otra vez
+let lastConfigLoad = 0;         // última carga buena de la configuración
 async function loadAllChannels() {
   try {
+    const versionBefore = { ...viewerPointsVersion };
+    const withPoints = !Object.keys(channelConfigs).length || Date.now() - BOOT_AT < POINTS_WARMUP_MS;
     // Se piden solo las columnas que el bot usa (antes select=* traía youtube_config con cola/historial, etc. cada 30s).
     // greeted_users solo en la primera carga (después vive en memoria). Si alguna columna no existe, cae a select=*.
-    const cols = LOAD_CHANNEL_COLUMNS.concat(greetedLoadedOnce ? [] : ['greeted_users']).join(',');
+    const cols = LOAD_CHANNEL_COLUMNS.concat(withPoints ? ['viewer_points'] : [], greetedLoadedOnce ? [] : ['greeted_users']).join(',');
     const hdrs = { 'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}` };
     let res = await fetch(`${SUPABASE_URL}/rest/v1/streamers?approved=eq.true&select=${cols}`, { headers: hdrs });
     let streamers = await res.json();
@@ -308,6 +323,18 @@ async function loadAllChannels() {
     } else if (!greetedLoadedOnce) {
       greetedLoadedOnce = true;
     }
+
+    // Canal nuevo (sin puntos en memoria): se piden los suyos aparte. Si esa lectura falla, el canal espera a la próxima
+    // vuelta: arrancarlo en cero haría que el siguiente guardado borrara los puntos de verdad.
+    const missing = streamers.filter(s => !('viewer_points' in s) && (goneChannels.has(s.twitch_username.toLowerCase()) || !channelConfigs[s.twitch_username.toLowerCase()]?.viewer_points));
+    if (missing.length) {
+      const pr = await fetch(`${SUPABASE_URL}/rest/v1/streamers?twitch_username=in.(${missing.map(s => encodeURIComponent(s.twitch_username)).join(',')})&select=twitch_username,viewer_points`, { headers: hdrs }).catch(() => null);
+      const rows = pr && pr.ok ? await pr.json().catch(() => null) : null;
+      const byName = Object.fromEntries((Array.isArray(rows) ? rows : []).map(r => [r.twitch_username, r.viewer_points]));
+      for (const s of missing) if (s.twitch_username in byName) s.viewer_points = byName[s.twitch_username];
+      streamers = streamers.filter(s => !missing.includes(s) || 'viewer_points' in s);
+    }
+    lastConfigLoad = Date.now();
 
     streamers.forEach(s => {
       const ch = s.twitch_username.toLowerCase();
@@ -330,11 +357,12 @@ async function loadAllChannels() {
         counters_permission: s.counters_permission || ['mod'],
         points_config:      s.points_config      || {},
         viewer_points:      (() => {
-          if (viewerPointsDirty[ch] && channelConfigs[ch]?.viewer_points) return channelConfigs[ch].viewer_points; // hay cambios sin guardar
+          const inMemory = goneChannels.has(ch) ? null : channelConfigs[ch]?.viewer_points;
+          if (inMemory && (!('viewer_points' in s) || viewerPointsDirty[ch] || viewerPointsVersion[ch] !== versionBefore[ch])) return inMemory;
           const vp = s.viewer_points || {};
           const levels = s.points_config?.levels || [{level:1,xp:0},{level:2,xp:100},{level:3,xp:300},{level:4,xp:600},{level:5,xp:1000}];
           // Preservar _level guardados en memoria (no sobreescribir con reload)
-          const existing = channelConfigs[ch]?.viewer_points || {};
+          const existing = (goneChannels.has(ch) ? null : channelConfigs[ch]?.viewer_points) || {};
           Object.keys(existing).filter(k => k.endsWith('_level')).forEach(k => {
             vp[k] = existing[k];
           });
@@ -363,7 +391,7 @@ async function loadAllChannels() {
         custom_bot_username: s.custom_bot_username || null,
         custom_bot_token:    s.custom_bot_token    || null,
       };
-      // Encendida/apagada desde el dashboard (system_commands.muffet === false = apagada). Se revisa cada 30 s.
+      // Encendida/apagada desde el dashboard (system_commands.muffet === false = apagada). El dashboard avisa al momento (config.changed).
       muffetActiveMap[ch] = (s.system_commands || {}).muffet !== false;
       if (!greetedMap[ch]) {
         // Restaurar lista de saludados desde Supabase — sobrevive reinicios del bot
@@ -374,6 +402,8 @@ async function loadAllChannels() {
     });
 
     const channelList = streamers.map(s => s.twitch_username.toLowerCase());
+    channelList.forEach(ch => goneChannels.delete(ch));
+    for (const ch of Object.keys(channelConfigs)) if (!channelList.includes(ch)) goneChannels.add(ch);
     const signature = channelList.slice().sort().join(',');
     if (signature !== lastChannelListSignature) {
       console.log(`🐻🕷️ Config cargada para ${streamers.length} canales:`, channelList.join(', '));
@@ -442,11 +472,7 @@ async function flushStats() {
     statsBuffer = {};
 
     for (const [ch, newStats] of Object.entries(byChannel)) {
-      const res = await fetch(
-        `${SUPABASE_URL}/rest/v1/streamers?twitch_username=eq.${ch}&limit=1`,
-        { headers: { 'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}` } }
-      );
-      const data = await res.json();
+      const data = await sbRow(ch, 'command_stats');
       const current = (data && data[0] && data[0].command_stats) || {};
       const updated = { ...current };
       for (const [cmd, count] of Object.entries(newStats)) { updated[cmd] = (updated[cmd] || 0) + count; delete cmdCountCache[`${ch}:${cmd}`]; }
@@ -579,9 +605,7 @@ async function refreshStreamerToken(twitchId, refreshToken) {
 
 // ── Obtener un access_token válido del streamer — lo renueva automáticamente si venció ──
 async function getFreshStreamerToken(channelName) {
-  const res = await fetch(`${SUPABASE_URL}/rest/v1/streamers?twitch_username=eq.${channelName}&limit=1`,
-    { headers: { 'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}` } });
-  const data = await res.json();
+  const data = await sbRow(channelName, 'twitch_id,access_token,refresh_token');
   const streamer = data?.[0];
   if (!streamer?.access_token) return { token: null, twitchId: streamer?.twitch_id };
   // Verificar validez del token actual
@@ -605,26 +629,45 @@ function cleanViewerPoints(viewerPoints) {
 // (antes cada apuesta/slot/juego lanzaba su propio PATCH sin esperar: podían llegar desordenados y pisar puntos nuevos con viejos)
 const viewerPointsSaveState = {};
 function saveViewerPoints(channelName, vpObj) {
-  const st = viewerPointsSaveState[channelName] || (viewerPointsSaveState[channelName] = { busy: false, latest: null });
+  const st = viewerPointsSaveState[channelName] || (viewerPointsSaveState[channelName] = { busy: false, latest: null, wake: null, done: null });
   st.latest = vpObj;
   viewerPointsDirty[channelName] = true;
-  if (st.busy) return;
+  viewerPointsVersion[channelName] = (viewerPointsVersion[channelName] || 0) + 1;
+  if (st.busy) return st.done;
   st.busy = true;
-  (async () => {
+  st.done = (async () => {
+    let fails = 0;
     while (st.latest) {
       const obj = st.latest;
       st.latest = null;
+      let ok = false, why = '';
       try {
-        await fetch(`${SUPABASE_URL}/rest/v1/streamers?twitch_username=eq.${channelName}`, {
+        const r = await fetch(`${SUPABASE_URL}/rest/v1/streamers?twitch_username=eq.${channelName}`, {
           method: 'PATCH',
           headers: { 'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({ viewer_points: cleanViewerPoints(obj) })
         });
-      } catch (e) { /* red caída: el siguiente guardado reenvía el estado completo */ }
+        ok = r.ok; why = `HTTP ${r.status}`;
+      } catch (e) { why = e.message; }
+      if (ok) { if (fails) console.log(`[puntos] #${channelName}: guardados después de ${fails} intento(s) fallido(s)`); fails = 0; continue; }
+      // No se guardó: siguen marcados como "sin guardar" y se reintenta (2 s, 4 s, 8 s… hasta 1 min) con lo más reciente
+      if (!st.latest) st.latest = obj;
+      if (fails++ % 10 === 0) console.error(`[puntos] #${channelName}: no se pudieron guardar (${why}); se reintenta`);
+      await new Promise(r => { st.wake = r; setTimeout(r, shuttingDown ? 500 : Math.min(60000, 2000 * 2 ** Math.min(fails - 1, 5))); });
     }
     st.busy = false;
-    delete viewerPointsDirty[channelName];
+    if (!xpFlushTimers[channelName]) delete viewerPointsDirty[channelName]; // si hay XP esperando su turno, sigue sin guardar
   })();
+  return st.done;
+}
+
+// ── Leer solo las columnas que hacen falta de un canal (antes se bajaba la fila completa para usar un dato) ──
+async function sbRow(channelName, cols) {
+  const run = async (c) => (await fetch(`${SUPABASE_URL}/rest/v1/streamers?twitch_username=eq.${channelName}&select=${c}&limit=1`,
+    { headers: { 'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}` } })).json();
+  let data = await run(cols);
+  if (!Array.isArray(data)) data = await run('*'); // alguna columna no existe en esta base
+  return Array.isArray(data) ? data : [];
 }
 
 // ══════════════════════════════════════════
@@ -680,9 +723,7 @@ async function addSubathonTime(client, channel, channelName, minutesToAdd, chatR
   }
   return withChannelLock(`subathon_${channelName}`, async () => {
     try {
-      const res = await fetch(`${SUPABASE_URL}/rest/v1/streamers?twitch_username=eq.${channelName}&limit=1`,
-        { headers: { 'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}` } });
-      const data = await res.json();
+      const data = await sbRow(channelName, 'subathon_config');
       const cfg = data?.[0]?.subathon_config || {};
       if (!cfg.enabled) { console.log(`[subathon] "${chatReason}" en #${channelName} ignorado — subathon_config.enabled es false en Supabase`); return; }
       if (typeof minutesToAdd === 'function') {
@@ -1266,9 +1307,7 @@ function withPokedleLock(channelName, fn) {
 // Asegura que el reto del día esté vigente — si cambió el día (hora RD), elige un Pokémon nuevo sin repetir hasta agotar la dex
 async function ensureTodayPokedle(channelName) {
   return withPokedleLock(channelName, async () => {
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/streamers?twitch_username=eq.${channelName}&limit=1`,
-      { headers: { 'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}` } });
-    const data = await res.json();
+    const data = await sbRow(channelName, 'pokedle_config');
     const cfg = data?.[0]?.pokedle_config || {};
     const today = currentRetoKey();
     if (cfg.current_day === today) return cfg; // ya está vigente
@@ -1446,14 +1485,19 @@ ${usedList ? `NO repitas estos títulos ya usados, y evita el mismo estilo/franq
   try {
     let raw;
     if (anthropic) {
-      const completion = await anthropic.messages.create({
-        model: 'claude-haiku-4-5-20251001',
-        max_tokens: 300,
-        messages: [{ role: 'user', content: prompt }],
-      });
-      raw = (completion.content?.[0]?.text || '').trim();
-    } else {
-      console.log('[emojigame] ANTHROPIC_API_KEY no configurada — usando Groq de respaldo');
+      try {
+        // Haiku 5.5 piensa antes de responder y eso cuenta en max_tokens: por eso el margen y el esfuerzo bajo
+        const completion = await anthropic.messages.create({
+          model: 'claude-haiku-5-5',
+          max_tokens: 2000,
+          output_config: { effort: 'low' },
+          messages: [{ role: 'user', content: prompt }],
+        });
+        raw = (completion.content || []).filter(b => b.type === 'text').map(b => b.text).join('\n').trim();
+      } catch (e) { console.error('[emojigame] Claude falló:', e.message); }
+    }
+    if (!raw) {
+      console.log('[emojigame] Usando Groq de respaldo');
       const completion = await groq.chat.completions.create({
         model: 'openai/gpt-oss-120b',
         messages: [{ role: 'system', content: prompt }],
@@ -1633,14 +1677,17 @@ function scheduleGreetedPersist(channelName) {
   if (greetedPersistTimers[channelName]) return;
   greetedPersistTimers[channelName] = setTimeout(() => {
     delete greetedPersistTimers[channelName];
+    persistGreeted(channelName);
+  }, 15000);
+}
+function persistGreeted(channelName) {
     const set = greetedMap[channelName];
-    if (!set) return;
-    fetch(`${SUPABASE_URL}/rest/v1/streamers?twitch_username=eq.${channelName}`, {
+    if (!set) return Promise.resolve();
+    return fetch(`${SUPABASE_URL}/rest/v1/streamers?twitch_username=eq.${channelName}`, {
       method: 'PATCH',
       headers: { 'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ greeted_users: Array.from(set) })
     }).catch(() => {});
-  }, 15000);
 }
 
 function getModTokenForChannel(channelName, client) {
@@ -1697,9 +1744,7 @@ async function helixTimeout(client, channelName, roomId, targetUserId, durationS
   // ── Refresh token de Spotify ──
 async function getSpotifyToken(channelName) {
   try {
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/streamers?twitch_username=eq.${channelName}&limit=1`,
-      { headers: { 'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}` } });
-    const data = await res.json();
+    const data = await sbRow(channelName, 'spotify_token,spotify_refresh,spotify_client_id,spotify_client_secret');
     const streamer = data?.[0];
     if (!streamer?.spotify_token) return null;
 
@@ -2195,9 +2240,7 @@ async function handleMessage(client, channel, tags, message, self) {
     if (activeSongRequests.has(lockKey)) return;
     activeSongRequests.add(lockKey);
     try {
-      const res = await fetch(`${SUPABASE_URL}/rest/v1/streamers?twitch_username=eq.${channelName}&limit=1`,
-        { headers: { 'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}` } });
-      const data = await res.json();
+      const data = await sbRow(channelName, 'spotify_config');
       const streamer = data?.[0];
       const spotifyConfig = streamer?.spotify_config || {};
 
@@ -2325,9 +2368,7 @@ async function handleMessage(client, channel, tags, message, self) {
 
         // Guardar en Supabase (límites + historial en una sola llamada)
         try {
-          const histRes = await fetch(`${SUPABASE_URL}/rest/v1/streamers?twitch_username=eq.${channelName}&limit=1`,
-            { headers: { 'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}` } });
-          const histData = await histRes.json();
+          const histData = await sbRow(channelName, 'spotify_config');
           const freshConfig = histData?.[0]?.spotify_config || {};
           const history = freshConfig.history || [];
           history.unshift({ name: track.name, artist: track.artists[0].name, image: track.album?.images?.[1]?.url || '', requester: username.toLowerCase(), requestedAt: new Date().toISOString() });
@@ -3454,6 +3495,7 @@ async function handleMessage(client, channel, tags, message, self) {
           headers: { 'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({ raffle_active: { active: true, prize, participants: [], started_at: new Date().toISOString() } })
         });
+        syncRaffleRewards(); // activar la recompensa del sorteo ya
         const rs = channelConfigs[channelName]?.raffle_settings || {};
         const joinCmd = rs.join_cmd || '!entrar';
         const joinHow = rs.entry_mode === 'reward'
@@ -3466,8 +3508,7 @@ async function handleMessage(client, channel, tags, message, self) {
     if (subCmd === 'end' || subCmd === 'fin') {
       if (!isMod(tags, channelName)) return;
       try { await withChannelLock(`raffle_${channelName}`, async () => {
-        const res = await fetch(`${SUPABASE_URL}/rest/v1/streamers?twitch_username=eq.${channelName}&limit=1`, { headers: { 'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}` } });
-        const data = await res.json();
+        const data = await sbRow(channelName, 'raffle_active');
         const raffle = data?.[0]?.raffle_active || {};
         if (!raffle.active) { client.say(channel, '⚠️ No hay un sorteo activo para terminar~ 🕷️'); return; }
         const participants = raffle.participants || [];
@@ -3478,6 +3519,7 @@ async function handleMessage(client, channel, tags, message, self) {
           headers: { 'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({ raffle_active: { active: false, prize: raffle.prize, winner, participants: [], ended_at: new Date().toISOString() } })
         });
+        syncRaffleRewards();
         await announceRaffleWinner(channelName); // una sola vez, aunque también lo detecte el revisor
       }); } catch(e) { client.say(channel, '⚠️ Error al terminar el sorteo'); }
       return;
@@ -3489,13 +3531,13 @@ async function handleMessage(client, channel, tags, message, self) {
         headers: { 'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ raffle_active: { active: false } })
       });
+      syncRaffleRewards();
       client.say(channel, '❌ Sorteo cancelado~ 🕷️');
       return;
     }
     if (subCmd === 'info') {
       try {
-        const res = await fetch(`${SUPABASE_URL}/rest/v1/streamers?twitch_username=eq.${channelName}&limit=1`, { headers: { 'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}` } });
-        const data = await res.json();
+        const data = await sbRow(channelName, 'raffle_active');
         const raffle = data?.[0]?.raffle_active || {};
         if (!raffle.active) { client.say(channel, '🎉 No hay sorteo activo~ 🕷️'); return; }
         client.say(channel, `🎉 Sorteo activo | Premio: ${raffle.prize} | Participantes: ${(raffle.participants||[]).length} 🕷️`);
@@ -3509,8 +3551,7 @@ async function handleMessage(client, channel, tags, message, self) {
   const joinCmd = (raffleConfig?.raffle_settings?.join_cmd || '!entrar').toLowerCase().trim();
   if (firstWord.toLowerCase() === joinCmd) {
     try { await withChannelLock(`raffle_${channelName}`, async () => { // serializado: dos viewers entrando a la vez no deben pisarse la lista
-      const res = await fetch(`${SUPABASE_URL}/rest/v1/streamers?twitch_username=eq.${channelName}&limit=1`, { headers: { 'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}` } });
-      const data = await res.json();
+      const data = await sbRow(channelName, 'raffle_active');
       const raffle = data?.[0]?.raffle_active || {};
       if (!raffle.active) return;
 
@@ -3736,9 +3777,7 @@ async function handleMessage(client, channel, tags, message, self) {
     if (guessMon.id === answer.id) {
       // Ganó — usar el lock para que solo el primero en llegar aquí quede marcado como ganador
       const result = await withPokedleLock(channelName, async () => {
-        const freshRes = await fetch(`${SUPABASE_URL}/rest/v1/streamers?twitch_username=eq.${channelName}&limit=1`,
-          { headers: { 'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}` } });
-        const freshData = await freshRes.json();
+        const freshData = await sbRow(channelName, 'pokedle_config');
         const freshCfg = freshData?.[0]?.pokedle_config || {};
         if (freshCfg.current_day !== currentRetoKey() || freshCfg.solved_by) return { alreadySolved: true, winner: freshCfg.solved_by, attempts: freshCfg.attempts };
 
@@ -4502,6 +4541,20 @@ async function checkExpiredPlans() {
 setInterval(checkExpiredPlans, 60 * 60 * 1000); // cada hora (las pruebas de Pro de 7 días vencen a cualquier hora)
 checkExpiredPlans(); // al iniciar
 
+// ── Recarga de la configuración: una a la vez; si llega otro aviso mientras tanto, se hace una más al terminar ──
+let reloadEverything = null, configLoadFailed = false, reloadTimer = null, reloadBusy = false, reloadAgain = false;
+function requestReload(delay = 1000) {
+  if (!reloadEverything || shuttingDown) return;
+  if (reloadBusy) { reloadAgain = true; return; }
+  if (reloadTimer) return; // ya hay una pedida: varios cambios seguidos = una sola recarga
+  reloadTimer = setTimeout(async () => {
+    reloadTimer = null; reloadBusy = true;
+    try { await reloadEverything(); } catch (e) { console.error('[config] error al recargar:', e.message); }
+    reloadBusy = false;
+    if (reloadAgain) { reloadAgain = false; requestReload(); }
+  }, delay);
+}
+
 async function start() {
   console.log('🐻🕷️ MuffetBot Multi-Canal iniciando...');
 
@@ -4531,8 +4584,10 @@ async function start() {
   setInterval(refreshCustomBotTokens, 15 * 60 * 1000);
 
   // Iniciar polling de ganadores de sorteo
-  setInterval(checkRaffleWinners, 10000);
-  setInterval(syncRaffleRewards, 10000);
+  // (respaldo cada minuto: lo normal es que el dashboard o el comando avisen al momento)
+  setInterval(checkRaffleWinners, 60000);
+  setInterval(syncRaffleRewards, 60000);
+  syncRaffleRewards();
 
   // Iniciar polling de stream en vivo (cada 60s)
   setInterval(checkStreamsLive, 60000);
@@ -4670,9 +4725,12 @@ async function start() {
   scheduleAutoMessages();
   scheduleEmojiAutoGames();
 
-  // Recargar config cada 30 segundos
-  setInterval(async () => {
+  // Recargar config: al momento cuando el dashboard avisa de un cambio, y cada 2 min de respaldo.
+  // Los primeros minutos, o si la última carga falló, cada 30 s.
+  reloadEverything = async () => {
+    const before = lastConfigLoad;
     await loadAllChannels();
+    configLoadFailed = lastConfigLoad === before;
     await setupCustomBots();
     scheduleAutoMessages();
     scheduleEmojiAutoGames();
@@ -4684,7 +4742,11 @@ async function start() {
         try { await mainClient.join(ch); console.log(`✅ Nuevo canal unido: ${ch}`); } catch(e) { if (String(e).includes('msg_banned')) bannedChannels[ch] = Date.now(); }
       }
     }
+  };
+  setInterval(() => {
+    if (configLoadFailed || Date.now() - BOOT_AT < POINTS_WARMUP_MS || Date.now() - lastConfigLoad >= 115000) requestReload(0);
   }, 30 * 1000);
+  botReady = true;
 
   // ── Estado de cada canal para el panel de admin (bot_status en Supabase) ──
   // Solo escribe cuando algo cambia o cada 20 min, así son pocas peticiones. Si la columna no existe, se apaga sola.
@@ -4764,6 +4826,19 @@ function queueFollowThanks(channelName) {
 
 // ── Handler de eventos de Twitch (follows, subs, bits) ──
 async function handleTwitchEvent(type, event) {
+  // ── El dashboard guardó algo que el bot usa ──
+  if (type === 'config.changed') { requestReload(); return; }
+  if (type === 'raffle.changed') { requestReload(); await syncRaffleRewards(); return; }
+  // ── El dashboard quitó a alguien del ranking (los puntos mandan en la memoria del bot) ──
+  if (type === 'points.remove') {
+    const ch = String(event.channel || '').toLowerCase(), user = String(event.user || '').toLowerCase();
+    const vp = channelConfigs[ch]?.viewer_points;
+    if (!vp || !user || !Object.hasOwn(vp, user)) return;
+    delete vp[user]; delete vp[user + '_level'];
+    saveViewerPoints(ch, vp);
+    return;
+  }
+
   // ── Nuevo follow (via EventSub) ──
   if (type === 'channel.follow') {
     const channelName = event.broadcaster_user_login?.toLowerCase();
@@ -4916,7 +4991,7 @@ async function announceRaffleWinner(ch) {
 // Revisor: red de seguridad por si el evento del dashboard no llegó (por ejemplo, el bot estaba reiniciándose)
 async function checkRaffleWinners() {
   try {
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/streamers?approved=eq.true&select=twitch_username,raffle_active`,
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/streamers?approved=eq.true&raffle_active->>winner=not.is.null&raffle_active->>announced=is.null&raffle_active->>ended_at=gte.${encodeURIComponent(new Date(Date.now() - RAFFLE_ANNOUNCE_MAX_AGE_MS).toISOString())}&select=twitch_username,raffle_active`,
       { headers: { 'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}` } });
     const streamers = await res.json();
     if (!Array.isArray(streamers)) return;
@@ -4948,7 +5023,7 @@ async function setRewardPaused(channelName, twitchId, rewardId, paused) {
 
 async function syncRaffleRewards() {
   try {
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/streamers?approved=eq.true&raffle_settings->>entry_mode=eq.reward&select=twitch_username,twitch_id,raffle_active,raffle_settings`,
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/streamers?approved=eq.true&raffle_settings->>entry_mode=eq.reward&select=twitch_username,twitch_id,raffle_settings,active:raffle_active->active`,
       { headers: { 'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}` } });
     const streamers = await res.json();
     if (!Array.isArray(streamers)) return;
@@ -4956,7 +5031,7 @@ async function syncRaffleRewards() {
       const ch = s.twitch_username?.toLowerCase();
       const rs = s.raffle_settings || {};
       if (!ch || rs.entry_mode !== 'reward' || !rs.reward_id || rs.reward_id !== rs.managed_reward_id) continue;
-      const shouldPause = !s.raffle_active?.active;
+      const shouldPause = !s.active;
       if (raffleRewardPaused[ch] === shouldPause) continue;
       if (raffleRewardRetryAt[ch] && Date.now() < raffleRewardRetryAt[ch]) continue;
       try {
@@ -5057,6 +5132,15 @@ async function checkStreamsLive() {
   } catch(e) {}
 }
 // ── Servidor HTTP para recibir eventos del dashboard ──
+const seenEventIds = new Map(); // el dashboard reintenta los avisos: cada uno trae un id y solo se atiende una vez
+function alreadyHandled(id) {
+  if (!id) return false;
+  const now = Date.now();
+  if (seenEventIds.has(id)) return true;
+  if (seenEventIds.size > 2000) for (const [k, t] of seenEventIds) if (now - t > 15 * 60 * 1000) seenEventIds.delete(k);
+  seenEventIds.set(id, now);
+  return false;
+}
 const server = http.createServer((req, res) => {
   if (req.method === 'POST' && req.url === '/event') {
     let body = '';
@@ -5065,7 +5149,9 @@ const server = http.createServer((req, res) => {
       try {
         const data = JSON.parse(body);
         if (data.secret !== BOT_SECRET) { console.log('[event] Secret incorrecto: se rechazó un evento (no se muestran claves en el log)'); res.writeHead(403); res.end(); return; }
-        console.log(`[event] Evento recibido: ${data.type}`);
+        if (!botReady || shuttingDown) { res.writeHead(503); res.end('arrancando'); return; } // el dashboard lo reintenta
+        if (alreadyHandled(data.id)) { res.writeHead(200); res.end('repetido'); return; }
+        if (data.type !== 'config.changed') console.log(`[event] Evento recibido: ${data.type}`);
         handleTwitchEvent(data.type, data.event).catch(e => console.error('[event]', e.message));
         res.writeHead(200); res.end('ok');
       } catch(e) { res.writeHead(400); res.end(); }
@@ -5101,6 +5187,34 @@ const server = http.createServer((req, res) => {
     res.writeHead(404); res.end();
   }
 });
+
+// ── Apagado ordenado: al actualizar o reiniciar, Railway avisa (SIGTERM) y da unos segundos (railway.json → drainingSeconds).
+//    Aquí se guarda lo que estaba esperando: puntos/XP, saludados y estadísticas de comandos. ──
+async function gracefulShutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[apagado] ${signal}: guardando lo pendiente…`);
+  setTimeout(() => { console.error('[apagado] se acabó el tiempo'); process.exit(1); }, 12000);
+  try {
+    for (const c of [mainClient, ...Object.values(customClients)]) { try { c?.disconnect?.()?.catch?.(() => {}); } catch (e) {} } // no entran más mensajes
+    for (const [ch, t] of Object.entries(xpFlushTimers)) { clearTimeout(t); delete xpFlushTimers[ch]; }
+    const jobs = [];
+    for (const ch of Object.keys(viewerPointsDirty)) {
+      if (!channelConfigs[ch]) continue;
+      jobs.push(saveViewerPoints(ch, channelConfigs[ch].viewer_points));
+      viewerPointsSaveState[ch].wake?.(); // si estaba esperando para reintentar, que lo haga ya
+    }
+    const points = jobs.length;
+    for (const [ch, t] of Object.entries(greetedPersistTimers)) { clearTimeout(t); delete greetedPersistTimers[ch]; jobs.push(persistGreeted(ch)); }
+    clearTimeout(statsFlushTimer);
+    jobs.push(flushStats());
+    await Promise.allSettled(jobs);
+    console.log(`[apagado] listo (puntos de ${points} canal(es))`);
+  } catch (e) { console.error('[apagado]', e.message); }
+  process.exit(0);
+}
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 
 server.listen(BOT_PORT, () => console.log(`🌐 Bot HTTP server en puerto ${BOT_PORT}`));
 
