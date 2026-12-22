@@ -32,6 +32,8 @@ const BOOT_AT = Date.now();
 let shuttingDown = false; // se está apagando: se guarda lo pendiente y no se aceptan eventos nuevos
 let botReady = false;     // ya cargó los canales y entró a Twitch
 
+const resumen = require('./resumen')({ url: SUPABASE_URL, key: SUPABASE_KEY }); // números de cada stream para el dashboard
+
 const groq = new Groq({ apiKey: GROQ_API_KEY });
 const ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY;
 const anthropic = ANTHROPIC_API_KEY ? new Anthropic({ apiKey: ANTHROPIC_API_KEY }) : null;
@@ -842,6 +844,7 @@ function addGoalProgress(client, ch, kind, amount) {
 // Sale aunque Muffet esté apagado o en silencio: la alerta en pantalla no depende del chat.
 // goalPromise (opcional): lo que devolvió addGoalProgress, para que la alerta muestre "🎯 Meta: 46%" ya con este evento sumado.
 function sendScreenAlert(ch, data, goalPromise) {
+  resumen.event(ch, data);
   const base = (process.env.BASE_URL || 'https://silklybot.com').replace(/\/$/, '');
   const timeout = new Promise(r => setTimeout(r, 3000, null));
   Promise.race([Promise.resolve(goalPromise).catch(() => null), timeout]).then(goal => {
@@ -2050,6 +2053,7 @@ async function handleMessage(client, channel, tags, message, self) {
   // Registrar viewer activo para {randomuser}
   if (!chatViewers[channelName]) chatViewers[channelName] = new Set();
   chatViewers[channelName].add(username.toLowerCase());
+  resumen.chat(channelName, tags.username || username, tags['first-msg'] === true || tags['first-msg'] === '1');
 
   // ── Detección de canjes de puntos de canal (Channel Point Redemptions) ──
   // NOTA: El canje real se procesa vía EventSub en server.js (handleRewardRedemption).
@@ -4846,6 +4850,7 @@ async function handleTwitchEvent(type, event) {
     if (!channelName || !followerName) return;
     const cfg = channelConfigs[channelName];
     if (!cfg) return;
+    resumen.follow(channelName, followerName);
     if (!isSysCmdEnabled(channelName, 'alert_follow')) return; // interruptor del dashboard
     if (!followBuffer[channelName]) followBuffer[channelName] = { names: [], timer: null };
     followBuffer[channelName].names.push(followerName);
@@ -5067,7 +5072,7 @@ async function checkStreamsLive() {
 
     // Helix permite hasta 100 user_login por consulta — una sola llamada para todos los canales
     const channels = streamers.map(s => s.twitch_username?.toLowerCase()).filter(Boolean);
-    const liveByChannel = {};
+    const liveByChannel = {}, checked = [];
     for (let i = 0; i < channels.length; i += 100) {
       const batch = channels.slice(i, i + 100);
       const query = batch.map(ch => `user_login=${ch}`).join('&');
@@ -5077,8 +5082,11 @@ async function checkStreamsLive() {
         });
         const data = await streamRes.json();
         (data.data || []).forEach(stream => { liveByChannel[stream.user_login.toLowerCase()] = stream; });
+        if (streamRes.ok && Array.isArray(data.data)) checked.push(...batch);
       } catch(e) {}
     }
+
+    await resumen.tick(liveByChannel, checked);
 
     for (const s of streamers) {
       const ch = s.twitch_username?.toLowerCase();
@@ -5207,7 +5215,7 @@ async function gracefulShutdown(signal) {
     const points = jobs.length;
     for (const [ch, t] of Object.entries(greetedPersistTimers)) { clearTimeout(t); delete greetedPersistTimers[ch]; jobs.push(persistGreeted(ch)); }
     clearTimeout(statsFlushTimer);
-    jobs.push(flushStats());
+    jobs.push(flushStats(), resumen.saveAll());
     await Promise.allSettled(jobs);
     console.log(`[apagado] listo (puntos de ${points} canal(es))`);
   } catch (e) { console.error('[apagado]', e.message); }
