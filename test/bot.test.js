@@ -6,7 +6,7 @@ const { fork } = require('node:child_process');
 
 const SECRET = 'prueba';
 let sb, sbPort, bot, botPort = 34000 + Math.floor(Math.random() * 2000), down = false;
-const log = [], said = [];
+const log = [], said = [], avisos = [];
 const nuevo = (name, pts) => ({ twitch_username: name, twitch_id: '1', approved: true, plan: 'free', viewer_points: pts, commands: {}, system_commands: {}, points_config: {}, raffle_active: {}, raffle_settings: {} });
 const db = { nee: nuevo('nee', { wolf: 500, zark: 40 }) };
 const wait = (ms) => new Promise(r => setTimeout(r, ms));
@@ -17,7 +17,7 @@ const points = (user, delta) => post('/points', { channel: 'nee', user, delta })
 function startBot() {
   bot = fork(path.join(__dirname, '..', 'index.js'), [], {
     execArgv: ['-r', path.join(__dirname, 'stub.js')], silent: true,
-    env: { PATH: process.env.PATH, PORT: botPort, BOT_SECRET: SECRET, SUPABASE_URL: `http://127.0.0.1:${sbPort}`, SUPABASE_KEY: 'k', TWITCH_CHANNEL: 'nee', TWITCH_BOT_USERNAME: 'bot', TWITCH_OAUTH_TOKEN: 'oauth:x', GROQ_API_KEY: 'x' },
+    env: { PATH: process.env.PATH, PORT: botPort, BASE_URL: `http://127.0.0.1:${sbPort}`, BOT_SECRET: SECRET, SUPABASE_URL: `http://127.0.0.1:${sbPort}`, SUPABASE_KEY: 'k', TWITCH_CHANNEL: 'nee', TWITCH_BOT_USERNAME: 'bot', TWITCH_OAUTH_TOKEN: 'oauth:x', GROQ_API_KEY: 'x' },
   });
   bot.out = ''; bot.stdout.on('data', d => bot.out += d); bot.stderr.on('data', d => bot.out += d);
   bot.on('message', m => said.push(m.say));
@@ -30,6 +30,7 @@ before(async () => {
       const u = new URL(req.url, 'http://x'); const q = u.searchParams;
       log.push({ m: req.method, q: u.search, t: Date.now(), b });
       const send = (c, o) => { res.writeHead(c, { 'Content-Type': 'application/json' }); res.end(o === undefined ? '' : JSON.stringify(o)); };
+      if (u.pathname === '/api/internal/changed') { avisos.push(JSON.parse(b)); return send(200, {}); }
       if (down) return send(503, { message: 'caido' });
       if (!u.pathname.endsWith('/streamers')) return send(200, []);
       let rows = Object.values(db);
@@ -79,6 +80,13 @@ test('un cambio del dashboard se aplica sin esperar', async () => {
   await wait(1800);
   bot.send({ chat: '!prueba', ch: 'nee', user: 'zark' });
   assert.ok(await until(() => said.some(x => x.includes('funciona')), 3000), said.join('\n'));
+});
+
+test('cambiar un contador en el chat avisa a los overlays', async () => {
+  db.nee.counters = { muertes: 3 }; avisos.length = 0;
+  await post('/event', { type: 'config.changed', event: {} }); await wait(1800);
+  bot.send({ chat: '!muertes +', ch: 'nee', user: 'nee', badges: { broadcaster: '1' } });
+  assert.ok(await until(() => avisos.some(a => a.channel === 'nee' && a.cols.includes('counters') && a.secret === SECRET), 4000), said.slice(-3).join(' | ') + JSON.stringify(db.nee.counters));
 });
 
 test('quitar a alguien del ranking no lo revive el bot', async () => {

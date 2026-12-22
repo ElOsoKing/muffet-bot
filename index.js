@@ -27,7 +27,29 @@ const BOT_PORT            = process.env.PORT || process.env.BOT_PORT || 3001;
 
 // ── Tiempo límite para todas las peticiones: si un servicio se cuelga, la función falla en 20 s en vez de quedarse esperando ──
 const _rawFetch = globalThis.fetch;
-globalThis.fetch = (url, opts = {}) => _rawFetch(url, opts.signal ? opts : { ...opts, signal: AbortSignal.timeout(20000) });
+globalThis.fetch = (url, opts = {}) => {
+  const p = _rawFetch(url, opts.signal ? opts : { ...opts, signal: AbortSignal.timeout(20000) });
+  if (opts.method === 'PATCH' && String(url).includes('/rest/v1/streamers?')) p.then(r => { if (r.ok) notifyOverlays(String(url), opts.body); }, () => {});
+  return p;
+};
+// Los overlays guardan estos datos en memoria (servidor del dashboard): cuando el bot los cambia, le avisa para que los lea de nuevo
+const OVERLAY_COLS = ['counters', 'goal_progress', 'subathon_config', 'raffle_active', 'youtube_config', 'spotify_token', 'plan', 'feature_flags'];
+const overlayPending = {}; // canal -> columnas (varios cambios seguidos = un aviso)
+function notifyOverlays(url, body) {
+  try {
+    const cols = Object.keys(JSON.parse(body)).filter(c => OVERLAY_COLS.includes(c));
+    const ch = decodeURIComponent(url.match(/twitch_username=eq\.([^&]+)/)?.[1] || '').toLowerCase();
+    if (!cols.length || !ch) return;
+    if (overlayPending[ch]) { cols.forEach(c => overlayPending[ch].add(c)); return; }
+    overlayPending[ch] = new Set(cols);
+    setTimeout(() => {
+      const list = [...overlayPending[ch]]; delete overlayPending[ch];
+      const send = () => _rawFetch(`${(process.env.BASE_URL || 'https://silklybot.com').replace(/\/$/, '')}/api/internal/changed`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ secret: BOT_SECRET, channel: ch, cols: list }), signal: AbortSignal.timeout(8000) });
+      send().catch(() => setTimeout(() => send().catch(() => {}), 3000)); // si tampoco llega, el servidor lo lee solo en menos de un minuto
+    }, 80);
+  } catch (e) {}
+}
 const BOOT_AT = Date.now();
 let shuttingDown = false; // se está apagando: se guarda lo pendiente y no se aceptan eventos nuevos
 let botReady = false;     // ya cargó los canales y entró a Twitch
