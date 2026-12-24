@@ -7,10 +7,13 @@ const http = require('http');
 //  RED DE SEGURIDAD — un error en un evento (raid, sub, comando, etc.) NUNCA debe tumbar
 //  el bot completo para los 18 canales. Se registra el error y el bot sigue vivo.
 // ══════════════════════════════════════════
+function avisoError(err) { try { avisos.fallo('error:' + String(err?.message || err).slice(0, 60), 'Error inesperado en el bot', err?.message || err); } catch (e) {} } // (antes de terminar de arrancar todavía no hay avisos)
 process.on('unhandledRejection', (err) => {
+  avisoError(err);
   console.error('🚨 [unhandledRejection] El bot casi se cae por esto, pero sigue vivo:', err?.message || err, err?.stack?.slice(0, 500));
 });
 process.on('uncaughtException', (err) => {
+  avisoError(err);
   console.error('🚨 [uncaughtException] El bot casi se cae por esto, pero sigue vivo:', err?.message || err, err?.stack?.slice(0, 500));
 });
 
@@ -29,9 +32,16 @@ const BOT_PORT            = process.env.PORT || process.env.BOT_PORT || 3001;
 const _rawFetch = globalThis.fetch;
 globalThis.fetch = (url, opts = {}) => {
   const p = _rawFetch(url, opts.signal ? opts : { ...opts, signal: AbortSignal.timeout(20000) });
+  if (SUPABASE_URL && String(url).startsWith(SUPABASE_URL)) p.then(r => avisos.base(r.status), e => avisos.base(0, e.message));
   if (opts.method === 'PATCH' && String(url).includes('/rest/v1/streamers?')) p.then(r => { if (r.ok) notifyOverlays(String(url), opts.body); }, () => {});
   return p;
 };
+// Avisos de fallas a Discord (ver avisos.js): con su propio webhook, o a través de la página si solo está puesto allá
+const WEB_URL = (process.env.BASE_URL || 'https://silklybot.com').replace(/\/$/, '');
+const avisos = require('./avisos')({ app: 'Bot de Twitch', webhook: process.env.DISCORD_ALERT_WEBHOOK, send: process.env.DISCORD_ALERT_WEBHOOK ? null : async (embed) => {
+  const r = await _rawFetch(`${WEB_URL}/api/internal/aviso`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(8000), body: JSON.stringify({ secret: BOT_SECRET, embed }) });
+  return r.ok && (await r.json()).ok;
+} });
 // Los overlays guardan estos datos en memoria (servidor del dashboard): cuando el bot los cambia, le avisa para que los lea de nuevo
 const OVERLAY_COLS = ['counters', 'goal_progress', 'subathon_config', 'raffle_active', 'youtube_config', 'spotify_token', 'plan', 'feature_flags'];
 const overlayPending = {}; // canal -> columnas (varios cambios seguidos = un aviso)
@@ -673,9 +683,10 @@ function saveViewerPoints(channelName, vpObj) {
         });
         ok = r.ok; why = `HTTP ${r.status}`;
       } catch (e) { why = e.message; }
-      if (ok) { if (fails) console.log(`[puntos] #${channelName}: guardados después de ${fails} intento(s) fallido(s)`); fails = 0; continue; }
+      if (ok) { if (fails) console.log(`[puntos] #${channelName}: guardados después de ${fails} intento(s) fallido(s)`); fails = 0; avisos.ok('puntos:' + channelName); continue; }
       // No se guardó: siguen marcados como "sin guardar" y se reintenta (2 s, 4 s, 8 s… hasta 1 min) con lo más reciente
       if (!st.latest) st.latest = obj;
+      avisos.fallo('puntos:' + channelName, `No se están guardando los puntos de ${channelName}`, `Motivo: ${why}. Siguen en la memoria del bot: no lo reinicies hasta que se arregle.`, { min: 6, ms: 5 * 60000 });
       if (fails++ % 10 === 0) console.error(`[puntos] #${channelName}: no se pudieron guardar (${why}); se reintenta`);
       await new Promise(r => { st.wake = r; setTimeout(r, shuttingDown ? 500 : Math.min(60000, 2000 * 2 ** Math.min(fails - 1, 5))); });
     }
@@ -4497,8 +4508,9 @@ async function refreshCustomBotTokens() {
           body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: row.custom_bot_refresh, client_id: process.env.TWITCH_CLIENT_ID, client_secret: process.env.TWITCH_CLIENT_SECRET }).toString()
         });
         const t = await tr.json();
-        if (!t.access_token) { console.error(`[bot-token] #${row.twitch_username}: no se pudo renovar el token de ${row.custom_bot_username} (${t.message || tr.status}) — hay que reconectar el bot`); continue; }
+        if (!t.access_token) { avisos.fallo('botpropio:' + row.twitch_username, `El bot propio de ${row.twitch_username} perdió el permiso`, `${row.custom_bot_username} no puede escribir hasta que el streamer lo reconecte en el dashboard.`); console.error(`[bot-token] #${row.twitch_username}: no se pudo renovar el token de ${row.custom_bot_username} (${t.message || tr.status}) — hay que reconectar el bot`); continue; }
         const token = 'oauth:' + t.access_token;
+        avisos.ok('botpropio:' + row.twitch_username);
         const pr = await fetch(`${SUPABASE_URL}/rest/v1/streamers?twitch_username=eq.${encodeURIComponent(row.twitch_username)}`, {
           method: 'PATCH', headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({ custom_bot_token: token, custom_bot_refresh: t.refresh_token || row.custom_bot_refresh, custom_bot_expires_at: new Date(Date.now() + (t.expires_in || 3600) * 1000).toISOString() })
@@ -4773,6 +4785,13 @@ async function start() {
     if (configLoadFailed || Date.now() - BOOT_AT < POINTS_WARMUP_MS || Date.now() - lastConfigLoad >= 115000) requestReload(0);
   }, 30 * 1000);
   botReady = true;
+  // ── Vigilancia: la página y la conexión al chat ──
+  avisos.vigilar('web', `${WEB_URL}/login`, 'La página no responde', 'Mírala en Render. Mientras tanto no funcionan el dashboard, los overlays ni los paneles.');
+  setInterval(() => {
+    if (shuttingDown) return;
+    if (mainClient.readyState() === 'OPEN') avisos.ok('chat');
+    else avisos.fallo('chat', 'El bot perdió la conexión con el chat de Twitch', 'Intenta reconectarse solo. Si no vuelve, reinícialo en Railway.', { min: 4 }); // 4 vueltas de 30 s
+  }, 30000);
 
   // ── Estado de cada canal para el panel de admin (bot_status en Supabase) ──
   // Solo escribe cuando algo cambia o cada 20 min, así son pocas peticiones. Si la columna no existe, se apaga sola.
@@ -4852,6 +4871,7 @@ function queueFollowThanks(channelName) {
 
 // ── Handler de eventos de Twitch (follows, subs, bits) ──
 async function handleTwitchEvent(type, event) {
+  if (type === 'aviso.prueba') { avisos.probar(); return; }
   // ── El dashboard guardó algo que el bot usa ──
   if (type === 'config.changed') { requestReload(); return; }
   if (type === 'raffle.changed') { requestReload(); await syncRaffleRewards(); return; }
@@ -5248,4 +5268,4 @@ process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 
 server.listen(BOT_PORT, () => console.log(`🌐 Bot HTTP server en puerto ${BOT_PORT}`));
 
-start().catch(console.error);
+start().catch((e) => { console.error(e); avisos.fallo('arranque', 'El bot no pudo arrancar', `${e?.message || e}\nSi habla de "Login", el token de Twitch del bot venció: hay que poner uno nuevo en Railway.`); });
