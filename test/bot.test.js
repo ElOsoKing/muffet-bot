@@ -32,6 +32,7 @@ before(async () => {
       const send = (c, o) => { res.writeHead(c, { 'Content-Type': 'application/json' }); res.end(o === undefined ? '' : JSON.stringify(o)); };
       if (u.pathname === '/api/internal/changed') { avisos.push(JSON.parse(b)); return send(200, {}); }
       if (down) return send(503, { message: 'caido' });
+      if (u.pathname.endsWith('/missions_config')) return send(200, req.method === 'GET' ? [{ channel: 'nee', config: { on: true }, state: {} }] : []);
       if (!u.pathname.endsWith('/streamers')) return send(200, []);
       let rows = Object.values(db);
       const eq = q.get('twitch_username');
@@ -98,6 +99,16 @@ test('un canal nuevo entra con sus puntos, nunca en cero', async () => {
   db.nuevo = nuevo('nuevo', { ana: 77 });
   await post('/event', { type: 'config.changed', event: {} });
   assert.ok(await until(async () => (await post('/points', { channel: 'nuevo', user: 'ana', delta: 0 }).then(r => r.json())).balance === 77));
+});
+
+test('misiones: el chat suma, !misiones contesta y la página las puede leer', async () => {
+  const ver = () => fetch(`http://127.0.0.1:${botPort}/missions`, { method: 'POST', body: JSON.stringify({ secret: SECRET, channel: 'nee', user: 'ana' }) }).then(r => r.json());
+  bot.send({ chat: 'hola a todos', ch: 'nee', user: 'Ana' });
+  assert.ok(await until(async () => (await ver()).missions?.find(m => m.type === 'msg')?.have === 1));
+  bot.send({ chat: '!misiones', ch: 'nee', user: 'Ana' });
+  assert.ok(await until(() => said.some(s => /@Ana 1\/30 Escribe 30 mensajes/.test(s))), said.slice(-5).join('\n'));
+  const r = await fetch(`http://127.0.0.1:${botPort}/missions`, { method: 'POST', body: JSON.stringify({ secret: 'malo', channel: 'nee' }) });
+  assert.equal(r.status, 403);
 });
 
 test('al apagarse guarda el XP que estaba esperando', async () => {

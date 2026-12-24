@@ -64,6 +64,28 @@ const BOOT_AT = Date.now();
 let shuttingDown = false; // se está apagando: se guarda lo pendiente y no se aceptan eventos nuevos
 let botReady = false;     // ya cargó los canales y entró a Twitch
 
+const misiones = require('./misiones')({ url: SUPABASE_URL, key: SUPABASE_KEY, isPro: (ch) => isPro(ch), // misiones y logros de los viewers
+  // Suma el premio y devuelve el nombre de la moneda del canal
+  award: (ch, name, points) => {
+    const cfg = channelConfigs[ch]; if (!cfg) return '';
+    const vp = cfg.viewer_points || (cfg.viewer_points = {}), u = name.toLowerCase();
+    vp[u] = (vp[u] || 0) + points;
+    saveViewerPoints(ch, vp);
+    return cfg.points_config?.emoji || '🏆';
+  },
+  say: (ch, text) => { if (muffetActiveMap[ch] !== false && !muffetSilentMap[ch]) (customClients[ch] || mainClient)?.say(`#${ch}`, text)?.catch?.(() => {}); },
+  screen: (ch, d) => { fetch(`${WEB_URL}/api/internal/logro`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(8000), body: JSON.stringify({ secret: BOT_SECRET, channel: ch, ...d }) }).catch(() => {}); },
+  // Una misión que en este canal no se puede cumplir (comando apagado o solo de Pro) no sale
+  usable: (ch, type) => {
+    const on = (id) => isSysCmdEnabled(ch, id), points = channelConfigs[ch]?.points_config || {};
+    if (points.enabled === false) return false;
+    if (type === 'play' || type === 'win') return !!points.enabled && (on('slots') || on('apostar'));
+    if (type === 'duel') return !!points.enabled && isPro(ch) && on('duelo');
+    if (type === 'guess') return (channelConfigs[ch]?.feature_flags?.dbdle !== false && on('dbdle')) || (isPro(ch) && (on('emojigame') || on('pokedle')));
+    return true;
+  } });
+const loginOf = new Map(); // nombre visible -> usuario, solo cuando son distintos (nombres en otro alfabeto)
+const mision = (ch, type, name) => misiones.event(ch, type, loginOf.get(name.toLowerCase()) || name.toLowerCase(), name);
 const resumen = require('./resumen')({ url: SUPABASE_URL, key: SUPABASE_KEY }); // números de cada stream para el dashboard
 
 const groq = new Groq({ apiKey: GROQ_API_KEY });
@@ -718,7 +740,7 @@ function withChannelLock(lockKey, fn) {
 }
 
 // Comandos propios de Muffet: no se pueden sobreescribir con !addcmd ni usar como nombre de contador
-const RESERVED_COMMANDS = ['!8ball','!accept','!aceptar','!addcmd','!addcounter','!apostar','!ask','!bet','!bola8','!cancion','!canción','!canjear','!cerrarencuesta','!clip','!cmds','!cola','!comandos','!dado','!dar','!dbdle','!dbdleranking','!dbdletop','!decline','!delcmd','!delcounter','!donaciones','!donar','!duel','!duelo','!editcmd','!emoji','!emojigame','!emojihint','!emojiranking','!emojiskip','!emojitop','!helixcheck','!encuesta','!endpoll','!game','!give','!juego','!level','!modcheck','!muffethabla','!muffetoff','!muffeton','!muffetsilencio','!muffetsilent','!muffetspeak','!muffetstatus','!nivel','!paypal','!pokedle','!pokedleranking','!pokedletop','!poll','!pregunta','!puntos','!queue','!random','!ranking','!rechazar','!redeem','!redes','!ruleta','!skip','!slots','!song','!sorteo','!sr','!subathon','!subathonranking','!subathontop','!subaton','!subatontop','!tiempo','!tip','!title','!titulo','!top','!toprimerin','!tragaperras','!uptime','!vskip','!xp','!youtube','!yt','!ytactual','!ytcola','!ytnext','!ytnow','!ytqueue','!ytskip'];
+const RESERVED_COMMANDS = ['!8ball','!accept','!aceptar','!addcmd','!addcounter','!apostar','!ask','!bet','!bola8','!cancion','!canción','!canjear','!cerrarencuesta','!clip','!cmds','!cola','!comandos','!dado','!dar','!dbdle','!dbdleranking','!dbdletop','!decline','!delcmd','!delcounter','!donaciones','!donar','!duel','!duelo','!editcmd','!emoji','!emojigame','!emojihint','!emojiranking','!emojiskip','!emojitop','!helixcheck','!encuesta','!endpoll','!game','!give','!juego','!level','!modcheck','!misiones','!mision','!logros','!muffethabla','!muffetoff','!muffeton','!muffetsilencio','!muffetsilent','!muffetspeak','!muffetstatus','!nivel','!paypal','!pokedle','!pokedleranking','!pokedletop','!poll','!pregunta','!puntos','!queue','!random','!ranking','!rechazar','!redeem','!redes','!ruleta','!skip','!slots','!song','!sorteo','!sr','!subathon','!subathonranking','!subathontop','!subaton','!subatontop','!tiempo','!tip','!title','!titulo','!top','!toprimerin','!tragaperras','!uptime','!vskip','!xp','!youtube','!yt','!ytactual','!ytcola','!ytnext','!ytnow','!ytqueue','!ytskip'];
 
 // ── Contadores: leer-modificar-guardar sobre datos frescos de Supabase (así no se pisan cambios hechos desde el dashboard) ──
 const counterShowCooldown = new Map();
@@ -2087,6 +2109,9 @@ async function handleMessage(client, channel, tags, message, self) {
   if (!chatViewers[channelName]) chatViewers[channelName] = new Set();
   chatViewers[channelName].add(username.toLowerCase());
   resumen.chat(channelName, tags.username || username, tags['first-msg'] === true || tags['first-msg'] === '1');
+  const loginLower = (tags.username || username).toLowerCase();
+  if (loginLower !== username.toLowerCase()) { if (loginOf.size > 2000) loginOf.clear(); loginOf.set(username.toLowerCase(), loginLower); }
+  if (loginLower !== channelName) misiones.seen(channelName, loginLower, username);
 
   // ── Detección de canjes de puntos de canal (Channel Point Redemptions) ──
   // NOTA: El canje real se procesa vía EventSub en server.js (handleRewardRedemption).
@@ -2795,6 +2820,7 @@ async function handleMessage(client, channel, tags, message, self) {
     channelConfigs[channelName].viewer_points = viewerPointsNow;
 
     saveViewerPoints(channelName, viewerPointsNow);
+    if (userLower !== channelName) { mision(channelName, 'play', username); if (mult > 1) mision(channelName, 'win', username); }
     return;
   }
 
@@ -2861,6 +2887,7 @@ async function handleMessage(client, channel, tags, message, self) {
     channelConfigs[channelName].viewer_points = viewerPoints;
 
     saveViewerPoints(channelName, viewerPoints);
+    if (userLower !== channelName) { mision(channelName, 'play', username); if (won) mision(channelName, 'win', username); }
     return;
   }
 
@@ -2931,6 +2958,7 @@ async function handleMessage(client, channel, tags, message, self) {
     // No dar XP al broadcaster en su propio canal
     const isBroadcasterXP = (tags.username || '').toLowerCase() === channelName.toLowerCase() || tags.badges?.broadcaster === '1';
     if (!isBroadcasterXP) {
+    if (!msgLower.startsWith('!')) misiones.event(channelName, 'msg', loginLower, username);
     // Dar XP por mensaje
     const isSub = !!tags.subscriber || !!tags.badges?.subscriber;
     const isVIP = !!tags.badges?.vip;
@@ -3021,6 +3049,20 @@ async function handleMessage(client, channel, tags, message, self) {
     const name = pointsConfig.name || 'puntos';
     const progress = nextLevel ? ` | Próximo nivel: ${nextLevel.xp - xp} ${name} más` : ' | ¡Nivel máximo!';
     client.say(channel, `${emoji} @${target} — Nivel ${currentLevel.level} (${currentLevel.name}) | ${xp} ${name}${progress} 🕷️`);
+    return;
+  }
+
+  if ((firstWord === '!misiones' || firstWord === '!mision' || firstWord === '!misión' || firstWord === '!logros') && misiones.active(channelName) && !config.commands?.[firstWord]) {
+    if (!isSysCmdEnabled(channelName, 'misiones') || loginLower === channelName) return;
+    if (cmdOnCooldown(channelName, 'misiones:' + loginLower, 10)) return;
+    const v = await misiones.view(channelName, loginLower);
+    const link = `${WEB_URL.replace(/^https?:\/\//, '')}/misiones/${channelName}`;
+    if (!v.on || v.wait) return;
+    if (firstWord === '!logros') {
+      const got = v.achievements.filter(a => a.got);
+      client.say(channel, `🏆 @${username} tienes ${got.length} de ${v.achievements.length} logros${got.length ? ': ' + got.slice(-5).map(a => `${a.icon} ${a.name}`).join(' · ') : ''} — ${link}`);
+    } else if (!v.missions.length) client.say(channel, `@${username} Hoy no hay misiones en este canal 🕷️`);
+    else client.say(channel, `🎯 @${username} ${v.missions.map(m => `${m.done ? '✅' : `${m.have}/${m.goal}`} ${m.name}`).join(' · ')} — ${link}`.slice(0, 480));
     return;
   }
 
@@ -3391,7 +3433,7 @@ async function handleMessage(client, channel, tags, message, self) {
     const sysActive = [
       ['game', '!game'], ['titulo', '!titulo'], ['uptime', '!uptime'],
       ['clip', '!clip'], ['redes', '!redes'], ['puntos', '!puntos'],
-      ['top', '!top'], ['apostar', '!apostar'], ['canjear', '!canjear'], ['duelo', '!duelo'],
+      ['top', '!top'], ['apostar', '!apostar'], ['canjear', '!canjear'], ['duelo', '!duelo'], ...(misiones.active(channelName) ? [['misiones', '!misiones'], ['misiones', '!logros']] : []),
       ['sorteo', '!sorteo'], ['random', '!random'], ['ask', '!ask'],
       ['bola8', '!8ball'], ['poll', '!poll'], ['cancion', '!cancion'],
       ['primerin', '!' + (channelConfigs[channelName]?.primerin_config?.command || 'primerin')],
@@ -3843,6 +3885,7 @@ async function handleMessage(client, channel, tags, message, self) {
         return;
       }
 
+      if (username.toLowerCase() !== channelName) mision(channelName, 'guess', username);
       const prompt = `¡El chat adivinó el Pokédle del día! Era "${answer.name}". Lo adivinó @${username} en ${result.attempts} intento${result.attempts===1?'':'s'} entre todos. Anúncialo emocionada con tu personalidad, en máximo 2 oraciones.`;
       const msg = await getMuffetResponse(channelName, prompt, username, { event: true, maxChars: EVENT_MSG_MAX_CHARS, fallback: `¡@${username} adivinó "${answer.name}" en ${result.attempts} intento${result.attempts===1?'':'s'}! 🕷️` });
       client.say(channel, `🔴 ${msg}`);
@@ -3915,6 +3958,7 @@ async function handleMessage(client, channel, tags, message, self) {
         client.say(channel, `🔪 ¡Justo a tiempo! @${result.winner} se te adelantó por un pelito — el DBDle actual ya se resolvió~ 🕷️`);
         return;
       }
+      if (username.toLowerCase() !== channelName) mision(channelName, 'guess', username);
       const prompt = `¡El chat adivinó el DBDle del día! Era "${dbdleShortName(answer)}". Lo adivinó @${username} en ${result.attempts} intento${result.attempts===1?'':'s'} entre todos y gana ${DBDLE_POINTS} puntos. Anúncialo emocionada con tu personalidad, en máximo 2 oraciones.`;
       const msg = await getMuffetResponse(channelName, prompt, username, { event: true, maxChars: EVENT_MSG_MAX_CHARS, fallback: `¡@${username} adivinó a ${dbdleShortName(answer)} en ${result.attempts} intento${result.attempts===1?'':'s'}! 🕷️` });
       client.say(channel, `🔪 ${msg}`);
@@ -4009,6 +4053,7 @@ async function handleMessage(client, channel, tags, message, self) {
       viewerPointsWin[winsKey] = (viewerPointsWin[winsKey] || 0) + 1;
 
       saveViewerPoints(channelName, viewerPointsWin);
+      if (userKey !== channelName) mision(channelName, 'guess', username);
 
       let winMsg = `🎉 ¡@${username} adivinó "${game.title}"! +${points} puntos~ 🕷️🎬`;
       if (currentStreak === 3) winMsg += ` 🔥 ¡Lleva 3 seguidas!`;
@@ -4123,6 +4168,7 @@ async function handleMessage(client, channel, tags, message, self) {
     channelConfigs[channelName].viewer_points = viewerPoints;
 
     saveViewerPoints(channelName, viewerPoints);
+    if (winner.toLowerCase() !== channelName) mision(channelName, 'duel', winner);
 
     const prompt = `¡Duelo de puntos! @${duel.challengerDisplay} retó a @${username} por ${duel.amount} ${name}. ¡Ganó @${winner}! Anúncialo emocionado con tu personalidad en máximo 2 oraciones.`;
     const msg = await getMuffetResponse(channelName, prompt, username, { event: true, maxChars: EVENT_MSG_MAX_CHARS, fallback: `¡Duelo de puntos! ¡Ganó @${winner}! 🎉` });
@@ -4785,6 +4831,9 @@ async function start() {
     if (configLoadFailed || Date.now() - BOOT_AT < POINTS_WARMUP_MS || Date.now() - lastConfigLoad >= 115000) requestReload(0);
   }, 30 * 1000);
   botReady = true;
+  misiones.reload();
+  setInterval(() => misiones.reload(), 10 * 60 * 1000);
+  setInterval(() => misiones.flush(), 60000);
   // ── Vigilancia: la página y la conexión al chat ──
   avisos.vigilar('web', `${WEB_URL}/login`, 'La página no responde', 'Mírala en Render. Mientras tanto no funcionan el dashboard, los overlays ni los paneles.');
   setInterval(() => {
@@ -4874,6 +4923,7 @@ async function handleTwitchEvent(type, event) {
   if (type === 'aviso.prueba') { avisos.probar(); return; }
   // ── El dashboard guardó algo que el bot usa ──
   if (type === 'config.changed') { requestReload(); return; }
+  if (type === 'missions.changed') { await misiones.reload(String(event.channel || '').toLowerCase()); return; }
   if (type === 'raffle.changed') { requestReload(); await syncRaffleRewards(); return; }
   // ── El dashboard quitó a alguien del ranking (los puntos mandan en la memoria del bot) ──
   if (type === 'points.remove') {
@@ -5129,6 +5179,7 @@ async function checkStreamsLive() {
     }
 
     await resumen.tick(liveByChannel, checked);
+    await misiones.live(liveByChannel, checked).catch(e => console.error('[misiones]', e.message));
 
     for (const s of streamers) {
       const ch = s.twitch_username?.toLowerCase();
@@ -5231,6 +5282,20 @@ const server = http.createServer((req, res) => {
         send(200, { ok: true, balance: Number(vp[user]) || 0, name: cfg.points_config?.name || 'puntos', emoji: cfg.points_config?.emoji || '🏆' });
       } catch (e) { send(400, { ok: false }); }
     });
+  } else if (req.method === 'POST' && req.url === '/missions') {
+    // La página del viewer pide sus misiones (el avance al día está en la memoria del bot)
+    let body = '';
+    req.on('data', chunk => { body += chunk; if (body.length > 10000) req.destroy(); });
+    req.on('end', async () => {
+      const send = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
+      try {
+        const d = JSON.parse(body), ch = String(d.channel || '').toLowerCase(), user = d.user ? String(d.user).toLowerCase() : null;
+        if (d.secret !== BOT_SECRET) return send(403, { ok: false });
+        const cfg = channelConfigs[ch]; if (!cfg) return send(200, { on: false });
+        const v = await misiones.view(ch, user && user !== ch ? user : null);
+        send(200, { ...v, balance: user ? Number(cfg.viewer_points?.[user]) || 0 : null, points_name: cfg.points_config?.name || 'puntos', points_emoji: cfg.points_config?.emoji || '🏆' });
+      } catch (e) { send(400, { ok: false }); }
+    });
   } else if (req.url === '/health') {
     res.writeHead(200); res.end('ok');
   } else {
@@ -5257,7 +5322,7 @@ async function gracefulShutdown(signal) {
     const points = jobs.length;
     for (const [ch, t] of Object.entries(greetedPersistTimers)) { clearTimeout(t); delete greetedPersistTimers[ch]; jobs.push(persistGreeted(ch)); }
     clearTimeout(statsFlushTimer);
-    jobs.push(flushStats(), resumen.saveAll());
+    jobs.push(flushStats(), resumen.saveAll(), misiones.flush());
     await Promise.allSettled(jobs);
     console.log(`[apagado] listo (puntos de ${points} canal(es))`);
   } catch (e) { console.error('[apagado]', e.message); }

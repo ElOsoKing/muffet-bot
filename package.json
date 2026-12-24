@@ -5,7 +5,7 @@
   "main": "index.js",
   "scripts": {
     "start": "node index.js",
-    "test": "node --test test/bot.test.js test/resumen.test.js"
+    "test": "node --test test/bot.test.js test/resumen.test.js test/misiones.test.js"
   },
   "engines": {
     "node": ">=18.0.0"
