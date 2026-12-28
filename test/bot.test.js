@@ -5,7 +5,7 @@ const path = require('node:path');
 const { fork } = require('node:child_process');
 
 const SECRET = 'prueba';
-let sb, sbPort, bot, botPort = 34000 + Math.floor(Math.random() * 2000), down = false;
+let sb, sbPort, bot, botPort = 20000 + Math.floor(Math.random() * 2000), down = false;
 const log = [], said = [], avisos = [], dicho = [], movs = [];
 const nuevo = (name, pts) => ({ twitch_username: name, twitch_id: '1', approved: true, plan: 'free', viewer_points: pts, commands: {}, system_commands: {}, points_config: {}, raffle_active: {}, raffle_settings: {} });
 const db = { nee: nuevo('nee', { wolf: 500, zark: 40 }) };
