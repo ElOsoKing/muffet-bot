@@ -6,7 +6,7 @@ const { fork } = require('node:child_process');
 
 const SECRET = 'prueba';
 let sb, sbPort, bot, botPort = 34000 + Math.floor(Math.random() * 2000), down = false;
-const log = [], said = [], avisos = [];
+const log = [], said = [], avisos = [], dicho = [], movs = [];
 const nuevo = (name, pts) => ({ twitch_username: name, twitch_id: '1', approved: true, plan: 'free', viewer_points: pts, commands: {}, system_commands: {}, points_config: {}, raffle_active: {}, raffle_settings: {} });
 const db = { nee: nuevo('nee', { wolf: 500, zark: 40 }) };
 const wait = (ms) => new Promise(r => setTimeout(r, ms));
@@ -20,7 +20,7 @@ function startBot() {
     env: { PATH: process.env.PATH, PORT: botPort, BASE_URL: `http://127.0.0.1:${sbPort}`, BOT_SECRET: SECRET, SUPABASE_URL: `http://127.0.0.1:${sbPort}`, SUPABASE_KEY: 'k', TWITCH_CHANNEL: 'nee', TWITCH_BOT_USERNAME: 'bot', TWITCH_OAUTH_TOKEN: 'oauth:x', GROQ_API_KEY: 'x' },
   });
   bot.out = ''; bot.stdout.on('data', d => bot.out += d); bot.stderr.on('data', d => bot.out += d);
-  bot.on('message', m => said.push(m.say));
+  bot.on('message', m => { if (m.say) { said.push(m.say); dicho.push(m); } if (m.join) movs.push('+' + m.join); if (m.part) movs.push('-' + m.part.replace('#', '')); });
   return until(async () => { const r = await post('/event', { type: 'config.changed', event: {} }).catch(() => null); return r?.status === 200; });
 }
 
@@ -109,6 +109,35 @@ test('misiones: el chat suma, !misiones contesta y la página las puede leer', a
   assert.ok(await until(() => said.some(s => /@Ana 1\/30 Escribe 30 mensajes/.test(s))), said.slice(-5).join('\n'));
   const r = await fetch(`http://127.0.0.1:${botPort}/missions`, { method: 'POST', body: JSON.stringify({ secret: 'malo', channel: 'nee' }) });
   assert.equal(r.status, 403);
+});
+
+test('el bot no entra a un chat hasta que lo activan, y sale sin borrar nada', async () => {
+  const recarga = () => post('/event', { type: 'config.changed', event: {} });
+  const enChat = (ch) => dicho.filter(m => m.ch.replace('#', '') === ch);
+  db.luna = { ...nuevo('luna', { ana: 50 }), feature_flags: { bot_off: true } };
+  await recarga(); await wait(2500);
+  assert.ok(!movs.includes('+luna'), 'entró sin permiso');
+  assert.equal((await post('/points', { channel: 'luna', user: 'ana', delta: 5 })).status, 404);
+  db.luna.feature_flags = { bot_off: false, bot_hi: true, bot_on_at: new Date().toISOString() };
+  await recarga();
+  assert.ok(await until(() => movs.includes('+luna')));
+  assert.ok(await until(() => enChat('luna').some(m => /Hola, chat/.test(m.say))), 'no saludó');
+  assert.ok(await until(() => db.luna.bot_status?.in_chat === true), 'no avisó que ya entró');
+  await recarga(); await wait(2500);
+  assert.equal(enChat('luna').length, 1, 'saludó dos veces');
+  assert.equal((await (await post('/points', { channel: 'luna', user: 'ana', delta: 5 })).json()).balance, 55);
+  db.luna.feature_flags = { bot_off: true };
+  await recarga();
+  assert.ok(await until(() => movs.includes('-luna')));
+  assert.ok(await until(() => db.luna.bot_status?.in_chat === false), 'no avisó que salió');
+  bot.send({ chat: '!comandos', ch: 'luna', user: 'Ana' });
+  await post('/event', { type: 'raffle.redemption', id: 'luna1', event: { channel: 'luna', username: 'ana', count: 3 } }); await wait(400);
+  assert.equal(enChat('luna').length, 1, 'habló estando fuera');
+  assert.equal(db.luna.viewer_points.ana, 55);
+  db.luna.feature_flags = { bot_off: false, bot_on_at: new Date().toISOString() };
+  await recarga();
+  assert.ok(await until(async () => (await post('/points', { channel: 'luna', user: 'ana', delta: 0 }).then(r => r.json())).balance === 55), 'al volver perdió los puntos');
+  assert.ok(!movs.includes('-nee') && !movs.includes('-nuevo'), 'sacó a un canal que no debía');
 });
 
 test('al apagarse guarda el XP que estaba esperando', async () => {

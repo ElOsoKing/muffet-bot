@@ -7,8 +7,8 @@ class Client extends EventEmitter {
   async connect() { return ['x', 1]; }
   async disconnect() { return ['x', 1]; }
   getChannels() { return this.ch; }
-  async join(c) { this.ch.push('#' + c.replace('#', '')); }
-  async part() {}
+  async join(c) { this.ch.push('#' + c.replace('#', '')); process.send?.({ join: c.replace('#', '') }); }
+  async part(c) { this.ch = this.ch.filter(x => x !== '#' + c.replace('#', '')); process.send?.({ part: c }); }
   async say(ch, msg) { process.send?.({ say: msg, ch }); }
   readyState() { return 'OPEN'; }
   isMod() { return false; }

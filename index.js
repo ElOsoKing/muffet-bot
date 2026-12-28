@@ -221,6 +221,8 @@ async function helixSend(ch, message, senderToken = TWITCH_OAUTH_TOKEN) {
 
 // getToken: devuelve el token IRC de la cuenta que habla con este cliente (bot principal o bot propio del canal)
 function installHelixSend(client, getToken = () => TWITCH_OAUTH_TOKEN, getLogin = null) {
+  const rawSay = client.say.bind(client);
+  client.say = async (channel, message) => offChannels.has(String(channel).replace('#', '').toLowerCase()) ? [channel, message] : rawSay(channel, message);
   if (HELIX_SEND_MODE === 'off') return;
   client._helixToken = getToken;
   client._helixLogin = getLogin;
@@ -269,6 +271,10 @@ function containsBannedWord(message, words) {
   return false;
 }
 // ── Estado del bot por canal (lo lee el panel de admin) ──
+// Canales que tienen el bot fuera de su chat (feature_flags.bot_off): cuentas nuevas que todavía no lo activan, o que lo sacaron.
+// Se ignoran al entrar a los chats y nada puede escribir ahí. Sus puntos y ajustes no se tocan.
+const offChannels = new Set();
+let reportStatusNow = null;
 const bannedChannels = {};   // { canal: timestamp } — Twitch rechazó la entrada con msg_banned
 const lastStatusSent = {};   // { canal: { sig, ts } } — para escribir en Supabase solo cuando algo cambia
 const tokenHealthCache = {}; // { token: { state, ts } }
@@ -380,6 +386,16 @@ async function loadAllChannels() {
       greetedLoadedOnce = true;
     }
 
+    // Los que tienen el bot fuera del chat no cuentan como canales del bot
+    const offNow = new Set(streamers.filter(s => s.feature_flags?.bot_off === true).map(s => s.twitch_username.toLowerCase()));
+    for (const s of streamers) { // (los saludados solo vienen en la primera carga: se guardan aunque ahora esté fuera)
+      const ch = s.twitch_username.toLowerCase();
+      if (offNow.has(ch) && !greetedMap[ch] && Array.isArray(s.greeted_users)) greetedMap[ch] = new Set(s.greeted_users);
+    }
+    offChannels.clear();
+    for (const ch of offNow) { offChannels.add(ch); muffetActiveMap[ch] = false; }
+    streamers = streamers.filter(s => !offNow.has(s.twitch_username.toLowerCase()));
+
     // Canal nuevo (sin puntos en memoria): se piden los suyos aparte. Si esa lectura falla, el canal espera a la próxima
     // vuelta: arrancarlo en cero haría que el siguiente guardado borrara los puntos de verdad.
     const missing = streamers.filter(s => !('viewer_points' in s) && (goneChannels.has(s.twitch_username.toLowerCase()) || !channelConfigs[s.twitch_username.toLowerCase()]?.viewer_points));
@@ -459,7 +475,7 @@ async function loadAllChannels() {
 
     const channelList = streamers.map(s => s.twitch_username.toLowerCase());
     channelList.forEach(ch => goneChannels.delete(ch));
-    for (const ch of Object.keys(channelConfigs)) if (!channelList.includes(ch)) goneChannels.add(ch);
+    for (const ch of Object.keys(channelConfigs)) if (!channelList.includes(ch) && !offChannels.has(ch)) goneChannels.add(ch); // (con el bot fuera, la memoria sigue siendo la buena)
     const signature = channelList.slice().sort().join(',');
     if (signature !== lastChannelListSignature) {
       console.log(`🐻🕷️ Config cargada para ${streamers.length} canales:`, channelList.join(', '));
@@ -4570,8 +4586,30 @@ async function refreshCustomBotTokens() {
   } catch (e) { console.error('[bot-token] error general:', e.message); }
 }
 
+// Saca el bot de los chats que lo tienen fuera (el principal o el propio)
+async function leaveOffChannels() {
+  let changed = false;
+  for (const ch of offChannels) {
+    const own = customClients[ch];
+    if (own) { delete customClients[ch]; try { await own.disconnect(); } catch (e) {} changed = true; console.log(`👋 El bot propio salió de #${ch}`); }
+    if (!linkedJoined.has(ch) && (mainClient?.getChannels() || []).some(c => c.replace('#', '').toLowerCase() === ch)) {
+      try { await mainClient.part(`#${ch}`); changed = true; console.log(`👋 El bot salió de #${ch}`); } catch (e) {}
+    }
+  }
+  return changed;
+}
+// Saludo al entrar por primera vez, si el streamer lo pidió al tocar "Meter el bot a mi chat"
+const helloSent = {};
+function sayHello(ch) {
+  const f = channelConfigs[ch]?.feature_flags || {};
+  if (offChannels.has(ch) || !f.bot_hi || !f.bot_on_at || helloSent[ch] === f.bot_on_at || Date.now() - Date.parse(f.bot_on_at) > 3 * 60 * 1000) return;
+  helloSent[ch] = f.bot_on_at;
+  (customClients[ch] || mainClient)?.say(`#${ch}`, '¡Hola, chat! Ya estoy por aquí 🕷️ Escribe !comandos para ver lo que puedo hacer.')?.catch?.(() => {});
+}
+
 async function setupCustomBots() {
   for (const [ch, config] of Object.entries(channelConfigs)) {
+    if (offChannels.has(ch)) continue;
     if (config.plan === 'pro' && config.custom_bot_username && config.custom_bot_token) {
       if (customClients[ch]) {
         // Ya conectado — asegurarse que mainClient salió
@@ -4651,7 +4689,7 @@ async function start() {
 
   // Asegurar que el canal principal siempre esté
   const mainChannel = process.env.TWITCH_CHANNEL || 'elosoking1';
-  if (!channels.includes(mainChannel)) channels.push(mainChannel);
+  if (!channels.includes(mainChannel) && !offChannels.has(mainChannel)) channels.push(mainChannel);
 
   mainClient = createMainClient(channels);
   installHelixSend(mainClient);
@@ -4815,17 +4853,23 @@ async function start() {
     const before = lastConfigLoad;
     await loadAllChannels();
     configLoadFailed = lastConfigLoad === before;
+    let moved = await leaveOffChannels();
+    const own = Object.keys(customClients).length;
     await setupCustomBots();
+    if (Object.keys(customClients).length !== own) moved = true;
     scheduleAutoMessages();
     scheduleEmojiAutoGames();
     await syncLinkedChannels();
     const currentChannels = mainClient.getChannels().map(c => c.replace('#',''));
     const allChannels = Object.keys(channelConfigs);
     for (const ch of allChannels) {
+      if (offChannels.has(ch)) continue;
       if (!currentChannels.includes(ch) && !customClients[ch]) {
-        try { await mainClient.join(ch); console.log(`✅ Nuevo canal unido: ${ch}`); } catch(e) { if (String(e).includes('msg_banned')) bannedChannels[ch] = Date.now(); }
+        try { await mainClient.join(ch); moved = true; console.log(`✅ Nuevo canal unido: ${ch}`); } catch(e) { if (String(e).includes('msg_banned')) bannedChannels[ch] = Date.now(); moved = true; }
       }
+      sayHello(ch);
     }
+    if (moved) reportStatusNow?.(); // el dashboard está esperando saber si ya entró o salió
   };
   setInterval(() => {
     if (configLoadFailed || Date.now() - BOOT_AT < POINTS_WARMUP_MS || Date.now() - lastConfigLoad >= 115000) requestReload(0);
@@ -4885,6 +4929,7 @@ async function start() {
       }
     } catch (e) { console.error('[estado] error:', e.message); }
   }
+  reportStatusNow = reportBotStatus;
   setTimeout(reportBotStatus, 60 * 1000);
   setInterval(reportBotStatus, 5 * 60 * 1000);
   if (HELIX_SEND_MODE !== 'off') { refreshHelixAuthorized(); setInterval(refreshHelixAuthorized, 2 * 60 * 1000); }
@@ -5163,7 +5208,7 @@ async function checkStreamsLive() {
     if (!appToken) return;
 
     // Helix permite hasta 100 user_login por consulta — una sola llamada para todos los canales
-    const channels = streamers.map(s => s.twitch_username?.toLowerCase()).filter(Boolean);
+    const channels = streamers.map(s => s.twitch_username?.toLowerCase()).filter(ch => ch && !offChannels.has(ch)); // sin bot en el chat no hay nada que anotar
     const liveByChannel = {}, checked = [];
     for (let i = 0; i < channels.length; i += 100) {
       const batch = channels.slice(i, i + 100);
@@ -5268,7 +5313,7 @@ const server = http.createServer((req, res) => {
         const d = JSON.parse(body);
         if (d.secret !== BOT_SECRET) return send(403, { ok: false });
         const ch = String(d.channel || '').toLowerCase(), user = String(d.user || '').toLowerCase(), delta = Math.trunc(Number(d.delta) || 0);
-        const cfg = channelConfigs[ch];
+        const cfg = offChannels.has(ch) ? null : channelConfigs[ch];
         if (!cfg || !/^[a-z0-9_]{2,25}$/.test(user) || Math.abs(delta) > 10000000) return send(404, { ok: false, error: 'channel' });
         if (cfg.points_config && cfg.points_config.enabled === false) return send(200, { ok: false, error: 'disabled' });
         const vp = cfg.viewer_points || (cfg.viewer_points = {});
@@ -5291,7 +5336,7 @@ const server = http.createServer((req, res) => {
       try {
         const d = JSON.parse(body), ch = String(d.channel || '').toLowerCase(), user = d.user ? String(d.user).toLowerCase() : null;
         if (d.secret !== BOT_SECRET) return send(403, { ok: false });
-        const cfg = channelConfigs[ch]; if (!cfg) return send(200, { on: false });
+        const cfg = offChannels.has(ch) ? null : channelConfigs[ch]; if (!cfg) return send(200, { on: false });
         const v = await misiones.view(ch, user && user !== ch ? user : null);
         send(200, { ...v, balance: user ? Number(cfg.viewer_points?.[user]) || 0 : null, points_name: cfg.points_config?.name || 'puntos', points_emoji: cfg.points_config?.emoji || '🏆' });
       } catch (e) { send(400, { ok: false }); }
