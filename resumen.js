@@ -27,7 +27,7 @@ module.exports = function crearResumen({ url, key, log = console, now = Date.now
   }
 
   const nueva = (stream) => ({ started_at: stream.started_at, last_seen: Date.parse(stream.started_at), title: '', games: {}, peak: 0, sum: 0, n: 0, line: [],
-    chat: {}, msgs: 0, first: 0, follows: [], nfollows: 0, subs: 0, resubs: 0, gifts: 0, bits: 0, raids: [], supporters: {}, from: 0, saved: 0 });
+    chat: {}, msgs: 0, first: 0, follows: [], nfollows: 0, subs: 0, resubs: 0, gifts: 0, bits: 0, raids: [], supporters: {}, clips: [], from: 0, saved: 0 });
 
   // Lo que ve el dashboard (sin la lista completa de quién escribió)
   function publico(ch, s) {
@@ -40,6 +40,7 @@ module.exports = function crearResumen({ url, key, log = console, now = Date.now
       top_chat: chatters.sort((a, b) => b[1] - a[1]).slice(0, 5).map(([user, count]) => ({ user, count })),
       follows: s.nfollows, follow_names: s.follows, subs: s.subs, resubs: s.resubs, gifts: s.gifts, bits: s.bits,
       supporters: Object.entries(s.supporters).map(([user, v]) => ({ user, ...v })).slice(0, 30), raids: s.raids,
+      clips: s.clips || [], ...(s.clip_error ? { clip_error: s.clip_error } : {}), // los que hizo el bot solo (clips.js)
     };
   }
 
@@ -130,5 +131,7 @@ module.exports = function crearResumen({ url, key, log = console, now = Date.now
   }
   const saveAll = () => Promise.allSettled(now() < offUntil ? [] : Object.entries(live).map(([ch, s]) => save(ch, s)));
 
-  return { tick, chat, follow, event, saveAll, _live: live };
+  // El stream que está pasando ahora mismo (null si no está en vivo)
+  const actual = (ch) => live[ch] && now() - live[ch].last_seen < 4 * 60 * 1000 ? live[ch] : null;
+  return { tick, chat, follow, event, saveAll, actual, _live: live };
 };

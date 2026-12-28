@@ -88,6 +88,9 @@ const misiones = require('./misiones')({ url: SUPABASE_URL, key: SUPABASE_KEY, i
 const loginOf = new Map(); // nombre visible -> usuario, solo cuando son distintos (nombres en otro alfabeto)
 const mision = (ch, type, name) => misiones.event(ch, type, loginOf.get(name.toLowerCase()) || name.toLowerCase(), name);
 const resumen = require('./resumen')({ url: SUPABASE_URL, key: SUPABASE_KEY }); // números de cada stream para el dashboard
+const clipsAuto = require('./clips')({ config: (ch) => channelConfigs[ch]?.feature_flags?.clips, isPro: (ch) => isPro(ch), live: resumen.actual, // clips automáticos
+  busy: (ch) => !!activeEmojiGames[ch], token: (ch) => getFreshStreamerToken(ch), clientId: process.env.TWITCH_CLIENT_ID || '',
+  say: (ch, text) => { if (muffetActiveMap[ch] !== false && !muffetSilentMap[ch]) (customClients[ch] || mainClient)?.say(`#${ch}`, text)?.catch?.(() => {}); } });
 
 const groq = new Groq({ apiKey: GROQ_API_KEY });
 const ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY;
@@ -922,6 +925,7 @@ function addGoalProgress(client, ch, kind, amount) {
 // goalPromise (opcional): lo que devolvió addGoalProgress, para que la alerta muestre "🎯 Meta: 46%" ya con este evento sumado.
 function sendScreenAlert(ch, data, goalPromise) {
   resumen.event(ch, data);
+  clipsAuto.event(ch, data);
   const base = (process.env.BASE_URL || 'https://silklybot.com').replace(/\/$/, '');
   const timeout = new Promise(r => setTimeout(r, 3000, null));
   Promise.race([Promise.resolve(goalPromise).catch(() => null), timeout]).then(goal => {
@@ -2132,6 +2136,7 @@ async function handleMessage(client, channel, tags, message, self) {
   chatViewers[channelName].add(username.toLowerCase());
   resumen.chat(channelName, tags.username || username, tags['first-msg'] === true || tags['first-msg'] === '1');
   const loginLower = (tags.username || username).toLowerCase();
+  clipsAuto.chat(channelName, loginLower, message);
   if (loginLower !== username.toLowerCase()) { if (loginOf.size > 2000) loginOf.clear(); loginOf.set(username.toLowerCase(), loginLower); }
   if (loginLower !== channelName) misiones.seen(channelName, loginLower, username);
 
@@ -3178,6 +3183,7 @@ async function handleMessage(client, channel, tags, message, self) {
 
       if (clipData.data?.[0]?.id) {
         const clipId = clipData.data[0].id;
+        clipsAuto.manual(channelName);
         client.say(channel, `✂️ @${username} Creando el clip... 🕷️`);
 
         // Verificar hasta 5 veces cada 3 segundos si el clip ya está listo
@@ -3204,7 +3210,7 @@ async function handleMessage(client, channel, tags, message, self) {
       } else if (clipData.error) {
         console.log(`[clip] Error para ${channelName}:`, JSON.stringify(clipData));
         if (clipData.status === 401 || clipData.error === 'Unauthorized') {
-          client.say(channel, `@${username} Sin permisos para crear clips — ZuuRdj necesita reconectar su cuenta en el dashboard 🕷️`);
+          client.say(channel, `@${username} Sin permisos para crear clips — el streamer tiene que volver a entrar a silklybot.com con Twitch 🕷️`);
         } else if (clipData.status === 404) {
           client.say(channel, `@${username} No se pudo crear el clip — ¿el stream está en vivo? 🕷️`);
         } else {
