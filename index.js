@@ -369,6 +369,7 @@ const xpFlushTimers = {};
 // todavía estaba guardando los suyos) y cuando aparece un canal nuevo: antes se bajaban los de todos cada 30 s.
 const POINTS_WARMUP_MS = 3 * 60 * 1000;
 const viewerPointsVersion = {}; // sube con cada guardado: una lectura que empezó antes de un guardado no lo puede pisar
+const lastChatActivity = {}; // canal -> última vez que escribió una persona (este bot y otros bots no cuentan)
 const goneChannels = new Set();  // canales que salieron de la lista (borrados o bloqueados): si vuelven, sus puntos se leen otra vez
 let lastConfigLoad = 0;         // última carga buena de la configuración
 async function loadAllChannels() {
@@ -2131,6 +2132,7 @@ async function handleMessage(client, channel, tags, message, self) {
   // Ignorar al bot
   if (username.toLowerCase() === botName) return;
 
+  lastChatActivity[channelName] = Date.now();
   // Registrar viewer activo para {randomuser}
   if (!chatViewers[channelName]) chatViewers[channelName] = new Set();
   chatViewers[channelName].add(username.toLowerCase());
@@ -4726,8 +4728,6 @@ async function start() {
   // Iniciar polling de stream en vivo (cada 60s)
   setInterval(checkStreamsLive, 60000);
 
-  // Rastrear última actividad del chat por canal
-  const lastChatActivity = {};
 
   // Cola anti-spam para auto mensajes
   const autoMsgQueue = {};
@@ -4829,7 +4829,7 @@ async function start() {
             if (muffetActiveMap[ch] === false) return;
             if (muffetSilentMap[ch]) return;
             const lastActivity = lastChatActivity[ch];
-            if (lastActivity && Date.now() - lastActivity > 10 * 60 * 1000) return;
+            if (!lastActivity || Date.now() - lastActivity > 10 * 60 * 1000) return; // nadie ha escrito (o el bot acaba de reiniciarse y no lo sabe): no se le habla a un chat vacío
             // Respetar gap mínimo entre cualquier mensaje automático de este canal
             const lastSent = lastAutoMsgSentAt[ch] || 0;
             if (Date.now() - lastSent < MIN_GAP_BETWEEN_AUTO_MSGS) return;
@@ -4845,16 +4845,6 @@ async function start() {
     }
   }
 
-  // Registrar actividad del chat
-  mainClient.on('message', (channel) => {
-    const ch = channel.replace('#','');
-    lastChatActivity[ch] = Date.now();
-  });
-  Object.values(customClients).forEach(c => {
-    c.on('message', (channel) => {
-      lastChatActivity[channel.replace('#','')] = Date.now();
-    });
-  });
 
   scheduleAutoMessages();
   scheduleEmojiAutoGames();
