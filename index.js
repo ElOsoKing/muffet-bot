@@ -386,6 +386,8 @@ async function loadAllChannels() {
     } else if (!greetedLoadedOnce) {
       greetedLoadedOnce = true;
     }
+    // Una lista vacía cuando ya había canales es una falla de la base: no se saca al bot de ningún chat por eso
+    if (!streamers.length && Object.keys(channelConfigs).length) { console.error('Error cargando canales: la lista llegó vacía'); return []; }
 
     // Los que tienen el bot fuera del chat no cuentan como canales del bot
     const offNow = new Set(streamers.filter(s => s.feature_flags?.bot_off === true).map(s => s.twitch_username.toLowerCase()));
@@ -395,6 +397,9 @@ async function loadAllChannels() {
     }
     offChannels.clear();
     for (const ch of offNow) { offChannels.add(ch); muffetActiveMap[ch] = false; }
+    // Cuentas bloqueadas, borradas o con otro nombre: ya no vienen en la lista, así que el bot también sale de su chat
+    const listed = new Set(streamers.map(s => s.twitch_username.toLowerCase()));
+    for (const ch of Object.keys(channelConfigs)) if (!listed.has(ch)) { offChannels.add(ch); muffetActiveMap[ch] = false; }
     streamers = streamers.filter(s => !offNow.has(s.twitch_username.toLowerCase()));
 
     // Canal nuevo (sin puntos en memoria): se piden los suyos aparte. Si esa lectura falla, el canal espera a la próxima
@@ -476,7 +481,7 @@ async function loadAllChannels() {
 
     const channelList = streamers.map(s => s.twitch_username.toLowerCase());
     channelList.forEach(ch => goneChannels.delete(ch));
-    for (const ch of Object.keys(channelConfigs)) if (!channelList.includes(ch) && !offChannels.has(ch)) goneChannels.add(ch); // (con el bot fuera, la memoria sigue siendo la buena)
+    for (const ch of Object.keys(channelConfigs)) if (!channelList.includes(ch) && !offNow.has(ch)) goneChannels.add(ch); // (con el bot fuera, la memoria sigue siendo la buena)
     const signature = channelList.slice().sort().join(',');
     if (signature !== lastChannelListSignature) {
       console.log(`🐻🕷️ Config cargada para ${streamers.length} canales:`, channelList.join(', '));
@@ -969,9 +974,9 @@ const linkedJoined = new Set();
 async function syncLinkedChannels() {
   if (!mainClient) return;
   const wanted = new Set();
-  for (const cfg of Object.values(channelConfigs)) {
+  for (const [owner, cfg] of Object.entries(channelConfigs)) {
     const sc = cfg?.subathon_config;
-    if (!sc?.enabled || !Array.isArray(sc.linked_channels)) continue;
+    if (goneChannels.has(owner) || !sc?.enabled || !Array.isArray(sc.linked_channels)) continue;
     for (const raw of sc.linked_channels) { const c = cleanLinkedName(raw); if (/^[a-z0-9_]{3,25}$/.test(c)) wanted.add(c); }
   }
   const current = mainClient.getChannels().map(c => c.replace('#', ''));

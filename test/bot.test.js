@@ -140,6 +140,28 @@ test('el bot no entra a un chat hasta que lo activan, y sale sin borrar nada', a
   assert.ok(!movs.includes('-nee') && !movs.includes('-nuevo'), 'sacó a un canal que no debía');
 });
 
+test('al bloquear una cuenta el bot sale de su chat, y al desbloquearla vuelve con sus puntos', async () => {
+  const recarga = () => post('/event', { type: 'config.changed', event: {} });
+  const n = (m) => movs.filter(x => x === m).length, entradas = n('+luna'), salidas = n('-luna'), guardada = db.luna;
+  delete db.luna; // bloqueada: ya no viene en la lista de canales aprobados
+  await recarga();
+  assert.ok(await until(() => n('-luna') === salidas + 1), 'no salió del chat');
+  const hablo = dicho.length;
+  bot.send({ chat: '!comandos', ch: 'luna', user: 'Ana' }); await wait(500);
+  assert.equal(dicho.slice(hablo).filter(m => m.ch.replace('#', '') === 'luna').length, 0, 'habló estando bloqueada');
+  await recarga(); await wait(2500);
+  assert.equal(n('+luna'), entradas, 'volvió a entrar estando bloqueada');
+  guardada.viewer_points = { ana: 91 }; db.luna = guardada;
+  await recarga();
+  assert.ok(await until(() => n('+luna') === entradas + 1), 'no volvió');
+  assert.equal((await (await post('/points', { channel: 'luna', user: 'ana', delta: 0 })).json()).balance, 91);
+  const todos = { ...db }, fuera = movs.filter(m => m[0] === '-').length; // una lista vacía es una falla, no un bloqueo de todos
+  for (const k of Object.keys(db)) delete db[k];
+  await recarga(); await wait(2500); Object.assign(db, todos);
+  assert.equal(movs.filter(m => m[0] === '-').length, fuera, 'se fue de los chats por una lista vacía');
+  await recarga(); await wait(2500);
+});
+
 test('al apagarse guarda el XP que estaba esperando', async () => {
   const antes = db.nee.viewer_points.luna;
   bot.send({ chat: 'hola a todos', ch: 'nee', user: 'luna' });
