@@ -25,7 +25,8 @@ const TWITCH_OAUTH_TOKEN  = process.env.TWITCH_OAUTH_TOKEN;
 const GROQ_API_KEY        = process.env.GROQ_API_KEY;
 const SUPABASE_URL        = process.env.SUPABASE_URL;
 const SUPABASE_KEY        = process.env.SUPABASE_KEY;
-const BOT_SECRET          = process.env.BOT_SECRET || 'muffetbot-internal-2026';
+// Igual a la de Render. Si falta, se inventa una: mejor que la página no pueda hablarle al bot a que cualquiera pueda
+const BOT_SECRET          = process.env.BOT_SECRET || (console.warn('⚠️ [seguridad] Falta BOT_SECRET en Railway: la página no puede hablar con el bot'), require('crypto').randomBytes(32).toString('hex'));
 const BOT_PORT            = process.env.PORT || process.env.BOT_PORT || 3001;
 
 // ── Tiempo límite para todas las peticiones: si un servicio se cuelga, la función falla en 20 s en vez de quedarse esperando ──
