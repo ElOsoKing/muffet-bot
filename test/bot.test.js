@@ -162,6 +162,21 @@ test('al bloquear una cuenta el bot sale de su chat, y al desbloquearla vuelve c
   await recarga(); await wait(2500);
 });
 
+test('la IA no dice links ajenos ni palabras prohibidas, y conversar tiene un tope', async () => {
+  Object.assign(db.nee, { ai_enabled: true, banned_words: ['tonto'], bot_prompt: 'Eres una araña', commands: { ...db.nee.commands, '!discord': 'Entra a https://discord.gg/abc123' } });
+  await post('/event', { type: 'config.changed', event: {} }); await wait(1500);
+  const dice = async (ia, user) => { const n = dicho.length; bot.send({ ia }); bot.send({ chat: '@bot dime algo', ch: 'nee', user }); await until(() => dicho.length > n, 2500); return dicho.slice(n).map(m => m.say).join(' '); };
+  const falso = await dice('Gana en https://estafa.ru/x o en regalo.gg/premio o bit.ly/abc ya', 'eva1');
+  assert.ok(falso.includes('[link]'), falso); assert.ok(!/estafa|regalo\.gg|bit\.ly/.test(falso), falso);
+  assert.ok((await dice('Es discord.gg/abc123! y silklybot.com', 'eva2')).includes('discord.gg/abc123! y silklybot.com'));
+  assert.ok(!(await dice('Es discord.gg/abc', 'eva3')).includes('discord.gg'), 'un pedazo de un link propio no vale');
+  assert.ok((await dice('Muy bien.me gusta, son 3.5 puntos', 'eva4')).includes('Muy bien.me gusta, son 3.5 puntos'));
+  assert.ok(!(await dice('eres un tonto', 'eva5')).includes('tonto'));
+  let n = 0; bot.on('message', m => { if (m.iaCall) n++; }); bot.send({ ia: 'hola' });
+  for (let i = 0; i < 12; i++) bot.send({ chat: '@bot hola ' + i, ch: 'nee', user: 'pesado' });
+  await wait(1500); assert.equal(n, 6, 'una persona no puede pasar de 6 por minuto');
+});
+
 test('al apagarse guarda el XP que estaba esperando', async () => {
   const antes = db.nee.viewer_points.luna;
   bot.send({ chat: 'hola a todos', ch: 'nee', user: 'luna' });

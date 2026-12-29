@@ -13,7 +13,8 @@ class Client extends EventEmitter {
   readyState() { return 'OPEN'; }
   isMod() { return false; }
 }
-class IA { constructor() { const f = async () => ({ choices: [{ message: { content: 'hola' } }], content: [{ type: 'text', text: 'hola' }] }); this.chat = { completions: { create: f } }; this.messages = { create: f }; } }
+let iaDice = 'hola'; // las pruebas pueden cambiar lo que responde la IA
+class IA { constructor() { const f = async () => (process.send?.({ iaCall: 1 }), { choices: [{ message: { content: iaDice } }], content: [{ type: 'text', text: iaDice }] }); this.chat = { completions: { create: f } }; this.messages = { create: f }; } }
 const real = Module._load;
 Module._load = function (name, ...rest) {
   if (name === 'tmi.js') return { Client, client: Client };
@@ -21,5 +22,6 @@ Module._load = function (name, ...rest) {
   return real.call(this, name, ...rest);
 };
 process.on('message', (m) => {
+  if (m.ia) iaDice = m.ia;
   if (m.chat) clients[0].emit('message', '#' + m.ch, { username: m.user, 'display-name': m.user, badges: m.badges || {}, 'user-id': '9', id: String(Math.random()), mod: !!m.mod }, m.chat, false);
 });
