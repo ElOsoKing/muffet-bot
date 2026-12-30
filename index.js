@@ -1309,6 +1309,8 @@ function addToHistory(channelName, role, content) {
   }
 }
 
+// Solo webhooks de Discord: así esta puerta no sirve para mandar nada a otro lado
+const DISCORD_WEBHOOK = process.env.DISCORD_WEBHOOK_PRUEBA ? new RegExp(process.env.DISCORD_WEBHOOK_PRUEBA) : /^https:\/\/(?:discord|discordapp)\.com\/api\/webhooks\/\d+\/[\w-]+$/;
 const claveOk = (v) => { const h = (x) => require('crypto').createHash('sha256').update(String(x)).digest(); return typeof v === 'string' && require('crypto').timingSafeEqual(h(v), h(BOT_SECRET)); };
 
 // ── Que nadie use la IA del bot contra el canal ──
@@ -5366,6 +5368,21 @@ const server = http.createServer((req, res) => {
         }
         send(200, { ok: true, balance: Number(vp[user]) || 0, name: cfg.points_config?.name || 'puntos', emoji: cfg.points_config?.emoji || '🏆' });
       } catch (e) { send(400, { ok: false }); }
+    });
+  } else if (req.method === 'POST' && req.url === '/discord') {
+    // La página pide mandar un mensaje a un webhook de Discord cuando Discord la frena a ella (429: Render comparte su dirección con otras páginas)
+    let body = '';
+    req.on('data', chunk => { body += chunk; if (body.length > 20000) req.destroy(); });
+    req.on('end', async () => {
+      const send = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
+      try {
+        const d = JSON.parse(body);
+        if (!claveOk(d.secret)) return send(403, { ok: false });
+        if (!DISCORD_WEBHOOK.test(String(d.url)) || !d.body || typeof d.body !== 'object') return send(400, { ok: false });
+        const r = await fetch(d.url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(8000), body: JSON.stringify(d.body) });
+        if (!r.ok) console.error('[discord] el webhook respondió', r.status);
+        send(200, { ok: r.ok, status: r.status });
+      } catch (e) { console.error('[discord]', e.name); send(502, { ok: false }); } // sin la dirección del webhook: es una clave
     });
   } else if (req.method === 'POST' && req.url === '/missions') {
     // La página del viewer pide sus misiones (el avance al día está en la memoria del bot)

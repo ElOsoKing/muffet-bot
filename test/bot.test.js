@@ -17,7 +17,7 @@ const points = (user, delta) => post('/points', { channel: 'nee', user, delta })
 function startBot() {
   bot = fork(path.join(__dirname, '..', 'index.js'), [], {
     execArgv: ['-r', path.join(__dirname, 'stub.js')], silent: true,
-    env: { PATH: process.env.PATH, PORT: botPort, BASE_URL: `http://127.0.0.1:${sbPort}`, BOT_SECRET: SECRET, SUPABASE_URL: `http://127.0.0.1:${sbPort}`, SUPABASE_KEY: 'k', TWITCH_CHANNEL: 'nee', TWITCH_BOT_USERNAME: 'bot', TWITCH_OAUTH_TOKEN: 'oauth:x', GROQ_API_KEY: 'x' },
+    env: { PATH: process.env.PATH, PORT: botPort, BASE_URL: `http://127.0.0.1:${sbPort}`, BOT_SECRET: SECRET, DISCORD_WEBHOOK_PRUEBA: `^http://127\\.0\\.0\\.1:${sbPort}/webhook$`, SUPABASE_URL: `http://127.0.0.1:${sbPort}`, SUPABASE_KEY: 'k', TWITCH_CHANNEL: 'nee', TWITCH_BOT_USERNAME: 'bot', TWITCH_OAUTH_TOKEN: 'oauth:x', GROQ_API_KEY: 'x' },
   });
   bot.out = ''; bot.stdout.on('data', d => bot.out += d); bot.stderr.on('data', d => bot.out += d);
   bot.on('message', m => { if (m.say) { said.push(m.say); dicho.push(m); } if (m.join) movs.push('+' + m.join); if (m.part) movs.push('-' + m.part.replace('#', '')); });
@@ -175,6 +175,15 @@ test('la IA no dice links ajenos ni palabras prohibidas, y conversar tiene un to
   let n = 0; bot.on('message', m => { if (m.iaCall) n++; }); bot.send({ ia: 'hola' });
   for (let i = 0; i < 12; i++) bot.send({ chat: '@bot hola ' + i, ch: 'nee', user: 'pesado' });
   await wait(1500); assert.equal(n, 6, 'una persona no puede pasar de 6 por minuto');
+});
+
+test('/discord: solo con la clave y solo a webhooks', async () => {
+  const antes = log.length, manda = (url, body = { content: 'hola' }, secret = SECRET) => fetch(`http://127.0.0.1:${botPort}/discord`, { method: 'POST', body: JSON.stringify({ secret, url, body }) });
+  assert.equal((await manda(`http://127.0.0.1:${sbPort}/webhook`, undefined, 'mala')).status, 403);
+  for (const u of [`http://127.0.0.1:${sbPort}/otra`, 'http://169.254.169.254/', '', null]) assert.equal((await manda(u)).status, 400);
+  assert.ok(!log.slice(antes).some(x => x.b.includes('hola')));
+  assert.deepEqual(await (await manda(`http://127.0.0.1:${sbPort}/webhook`)).json(), { ok: true, status: 200 });
+  assert.ok(log.slice(antes).some(x => x.b === '{"content":"hola"}'));
 });
 
 test('al apagarse guarda el XP que estaba esperando', async () => {
